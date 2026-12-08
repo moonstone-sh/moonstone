@@ -1813,6 +1813,14 @@ pub fn link_project_env_at(
     for (live_links) |ll| {
         const policy = ll.role.getProjectionPolicy();
         if (ll.pkg_kind == .bin) {
+            // A bin package's Lua modules are part of what it provides, as in
+            // its registry artifact: project them for roles that link modules
+            // into the project (a `runtime` path dependency on a CLI package
+            // that is also a library, such as Clingy).
+            if (policy.link_lua_modules_to_root and !policy.metadata_only) {
+                try projectLiveSourceModules(allocator, io, env_dir, ll.source_path, lua_ver_dot);
+            }
+
             // For binary packages, link binaries from source project's bin/ or specified path
             const src_bin_path = try std.fs.path.join(allocator, &.{ ll.source_path, "bin" });
             defer allocator.free(src_bin_path);

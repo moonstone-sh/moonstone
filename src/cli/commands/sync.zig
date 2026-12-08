@@ -4594,7 +4594,7 @@ fn checkLinkedRuntimeAbiForReplay(
     var linked_mt = try moonstone.domain.manifest.MoonstoneToml.parse(allocator, content);
     defer linked_mt.deinit(allocator);
 
-    if (!moonstone.resolution.options.runtimeAbiMatches(active_lua_abi, linked_mt.runtime.abi)) {
+    if (!try moonstone.resolution.sources.path.linkedTreeAbiAccepted(allocator, io, active_lua_abi, source_path, &linked_mt)) {
         const suggested_role: ?[]const u8 = if (linked_mt.package.kind == .script or linked_mt.package.kind == .bin)
             "tool"
         else

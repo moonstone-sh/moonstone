@@ -27,6 +27,10 @@ TOML
 cat >"$WORKDIR/linked/src/hyg_tool_mismatch.lua" <<'LUA'
 return true
 LUA
+# A compiled Lua C module binds the tree to its declared ABI, so only the tool
+# role (its own interpreter) can take it; a pure-Lua tree would resolve as a
+# dev dependency too (see link_runtime_abi_pure_lua.sh).
+: >"$WORKDIR/linked/src/hyg_tool_mismatch_core.so"
 
 (cd "$WORKDIR/linked" && "$MOON_BIN" link)
 (cd "$WORKDIR/app" && "$MOON_BIN" init . --name hyg-tool-app --no-git --no-sync && "$MOON_BIN" set lua@5.4 --no-sync)

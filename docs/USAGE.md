@@ -74,6 +74,19 @@ native modules, bytecode, or other runtime-specific generated output. A source
 fallback remains the portable recovery path when such a package can be built
 locally.
 
+The same rule applies to a working tree consumed with `path:` or `link:`. Its
+`[interpreter]` says where the tree's own scripts and binaries run; when the
+tree is pure Lua, a project on another ABI can still depend on it (for example,
+a LuaJIT project on a Lua 5.4 `bin` checkout), and its `src/` modules are
+projected as usual. A tree is bound to its declared ABI when it carries native
+code: a `[build]` table, `[provides] native_lib`, or a compiled Lua C module
+(`.so`, `.dylib`, `.dll`) under `src/`. Such a tree is refused with
+`linked package … requires Lua ABI …` unless it is a `tool` dependency, which
+runs on its own interpreter. Only the tree's runtime-facing dependencies
+(`runtime`, `helper`, `optional`, `external`) join the consumer's closure;
+its `dev`, `build` and `tool` dependencies stay its own, as in its registry
+build.
+
 ## 3. Verification
 
 Before publishing, test your package locally:

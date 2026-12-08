@@ -1284,7 +1284,7 @@ pub const RegistryProvider = struct {
 
                     if (self.options.runtime) |active_abi| {
                         const role = self.targetRole(art.name);
-                        if (!linkedPackageUsesIsolatedRuntime(role, mt.package.kind) and !root.options.runtimeAbiMatches(active_abi, mt.runtime.abi)) {
+                        if (!linkedPackageUsesIsolatedRuntime(role, mt.package.kind) and !try path_resolver.linkedTreeAbiAccepted(self.allocator, self.io, active_abi, lp, &mt)) {
                             const suggested_role: ?[]const u8 = if (mt.package.kind == .script or mt.package.kind == .bin)
                                 try self.allocator.dupe(u8, "tool")
                             else
@@ -1302,6 +1302,7 @@ pub const RegistryProvider = struct {
                     }
 
                     for (mt.dependencies.items) |dep| {
+                        if (!path_resolver.linkedDependencyReachesConsumers(dep.role)) continue;
                         const raw_spec = try dep.toSpecString(self.allocator);
                         defer self.allocator.free(raw_spec);
                         const spec = try package_spec.parsePackageSpec(self.allocator, raw_spec);
