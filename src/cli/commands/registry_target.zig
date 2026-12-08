@@ -16,7 +16,9 @@ fn usage(stdout: *std.Io.Writer) !void {
         \\       moon registry init --file <path> [--name <name>]
         \\
         \\Target operations:
-        \\  publish --descriptor <package.toml> [--artifact <archive>] [--json]
+        \\  publish --descriptor <package.toml> [--artifact <archive>]... [--json]
+        \\                 (repeat --artifact for a multi-target descriptor; each
+        \\                 archive binds to the [[artifacts]] entry with its hash)
         \\  sync [--json]
         \\  fetch --descriptor <name>@<version> [--output <path>] [--json]
         \\  remove <name>@<version> [--json]
@@ -142,10 +144,19 @@ fn dispatchImpl(args: []const []const u8, ctx: *router.Context) !void {
     if (std.mem.eql(u8, operation, "publish")) {
         const descriptor = option(rest, "--descriptor") orelse return error.MissingArgument;
         const artifact = option(rest, "--artifact") orelse option(rest, "--blob");
+        var artifacts = std.ArrayList([]const u8).empty;
+        defer artifacts.deinit(ctx.allocator);
+        {
+            var index: usize = 0;
+            while (index + 1 < rest.len) : (index += 1) {
+                if (std.mem.eql(u8, rest[index], "--artifact") or std.mem.eql(u8, rest[index], "--blob")) try artifacts.append(ctx.allocator, rest[index + 1]);
+            }
+        }
         return (file_commands.RegistryPushCommand{
             .registry = resolved.target.path,
             .descriptor = descriptor,
             .blob = artifact,
+            .blobs = artifacts.items,
             .update = hasFlag(rest, "--update"),
             .replace = hasFlag(rest, "--replace"),
             .yes = hasFlag(rest, "--yes"),

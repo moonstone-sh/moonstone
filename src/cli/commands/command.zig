@@ -38,6 +38,7 @@ pub const list = @import("list.zig").ListCommand;
 pub const doctor = @import("doctor.zig").DoctorCommand;
 pub const version = @import("version.zig").VersionCommand;
 pub const env = @import("env.zig").EnvCommand;
+pub const build = @import("build.zig").BuildCommand;
 
 pub const artifact = struct {
     pub const hash = @import("artifact_hash.zig").ArtifactHashCommand;

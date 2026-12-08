@@ -106,6 +106,7 @@ pub fn main(init: std.process.Init) !void {
         router.CommandNode.from(command_mod.doctor),
         router.CommandNode.from(command_mod.version),
         router.CommandNode.from(command_mod.env),
+        router.CommandNode.from(command_mod.build),
         router.CommandNode.from(@import("commands/completions.zig").CompletionsCommand),
 
         router.CommandNode.group("manifest", "Inspect the project manifest through versioned semantic contracts", &.{

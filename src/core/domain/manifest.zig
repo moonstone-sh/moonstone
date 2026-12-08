@@ -1385,8 +1385,13 @@ pub const MoonstoneToml = struct {
     /// the only declaration site available. Only `native_lib` is accepted here:
     /// Lua modules already have a conventional `src/` layout that the project
     /// linker discovers, while a native library has no discoverable location.
+    ///
+    /// `types` lists directories of LuaCATS/LuaLS definition files (`---@meta`).
+    /// They are projected for editors under `.moonstone/env/share/types/` and
+    /// never onto `LUA_PATH`, so a stub can never shadow the module it describes.
     pub const DeclaredProvides = struct {
         native_lib: []const FeatureProvision = &.{},
+        types: []const []const u8 = &.{},
     };
 
     manifest_version: u32 = 2,
@@ -1420,6 +1425,35 @@ pub const MoonstoneToml = struct {
 
     pub const Build = struct {
         env: std.StringArrayHashMapUnmanaged(BuildEnvVar) = .{},
+        lua_cmodule: []const LuaCModuleBuild = &.{},
+    };
+
+    /// The tool that turns a package's sources into a Lua C module.
+    pub const NativeBuilder = enum {
+        cargo,
+    };
+
+    /// `[[build.lua_cmodule]]`: a Lua C module the package builds from its own
+    /// sources. `moon sync` builds it for the host when the package is the
+    /// project or a `path:`/`link:` dependency; `moon build --target` builds it
+    /// for one release target. `name` is the `require` name (and the
+    /// `luaopen_<name>` symbol); `lib` is the builder's library target name.
+    pub const LuaCModuleBuild = struct {
+        name: []const u8,
+        builder: NativeBuilder = .cargo,
+        /// Builder manifest, relative to the package root.
+        manifest: []const u8,
+        /// Library target name in the builder manifest (`[lib] name` for Cargo).
+        lib: []const u8,
+        /// Build profile (`release`, `dev`, or a custom Cargo profile).
+        profile: []const u8,
+
+        pub fn deinit(self: LuaCModuleBuild, allocator: std.mem.Allocator) void {
+            allocator.free(self.name);
+            allocator.free(self.manifest);
+            allocator.free(self.lib);
+            allocator.free(self.profile);
+        }
     };
 
     pub const OrbitConfig = struct {
@@ -1537,6 +1571,98 @@ pub const MoonstoneToml = struct {
         }
 
         return try provisions.toOwnedSlice(allocator);
+    }
+
+    fn isLuaModuleName(name: []const u8) bool {
+        if (name.len == 0 or name[0] == '.' or name[name.len - 1] == '.') return false;
+        if (std.mem.indexOf(u8, name, "..") != null) return false;
+        for (name) |c| {
+            if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '.')) return false;
+        }
+        return !std.ascii.isDigit(name[0]);
+    }
+
+    fn isSafeRelativePath(value: []const u8) bool {
+        if (value.len == 0 or value[0] == '/' or value[0] == '\\') return false;
+        if (value.len >= 2 and value[1] == ':') return false;
+        var it = std.mem.tokenizeAny(u8, value, "/\\");
+        while (it.next()) |segment| {
+            if (std.mem.eql(u8, segment, "..")) return false;
+        }
+        return true;
+    }
+
+    /// Parse `[[build.lua_cmodule]]`.
+    fn parseLuaCModuleBuilds(allocator: std.mem.Allocator, value: toml.Value) ![]const LuaCModuleBuild {
+        if (value != .array) return error.InvalidBuildLuaCModule;
+        var builds = std.ArrayList(LuaCModuleBuild).empty;
+        errdefer {
+            for (builds.items) |entry| entry.deinit(allocator);
+            builds.deinit(allocator);
+        }
+        for (value.array.items) |entry_value| {
+            if (entry_value != .table) return error.InvalidBuildLuaCModule;
+            const entry = entry_value.table;
+            const name_value = entry.get("name") orelse return error.MissingBuildLuaCModuleName;
+            if (name_value != .string or !isLuaModuleName(name_value.string)) return error.InvalidBuildLuaCModuleName;
+            for (builds.items) |existing| {
+                if (std.mem.eql(u8, existing.name, name_value.string)) return error.DuplicateBuildLuaCModule;
+            }
+            const builder_value = entry.get("builder") orelse return error.MissingBuildLuaCModuleBuilder;
+            if (builder_value != .string) return error.InvalidBuildLuaCModuleBuilder;
+            const builder = std.meta.stringToEnum(NativeBuilder, builder_value.string) orelse return error.UnsupportedBuildLuaCModuleBuilder;
+            const manifest_path = if (entry.get("manifest")) |v| blk: {
+                if (v != .string or !isSafeRelativePath(v.string)) return error.InvalidBuildLuaCModuleManifest;
+                break :blk v.string;
+            } else "Cargo.toml";
+            const lib = if (entry.get("lib")) |v| blk: {
+                if (v != .string or v.string.len == 0) return error.InvalidBuildLuaCModuleLib;
+                for (v.string) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return error.InvalidBuildLuaCModuleLib;
+                break :blk v.string;
+            } else name_value.string;
+            const profile = if (entry.get("profile")) |v| blk: {
+                if (v != .string or v.string.len == 0) return error.InvalidBuildLuaCModuleProfile;
+                for (v.string) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return error.InvalidBuildLuaCModuleProfile;
+                break :blk v.string;
+            } else "release";
+            if (std.mem.indexOfScalar(u8, lib, '.') != null) return error.InvalidBuildLuaCModuleLib;
+
+            const name = try allocator.dupe(u8, name_value.string);
+            errdefer allocator.free(name);
+            const owned_manifest = try allocator.dupe(u8, manifest_path);
+            errdefer allocator.free(owned_manifest);
+            const owned_lib = try allocator.dupe(u8, lib);
+            errdefer allocator.free(owned_lib);
+            try builds.append(allocator, .{
+                .name = name,
+                .builder = builder,
+                .manifest = owned_manifest,
+                .lib = owned_lib,
+                .profile = try allocator.dupe(u8, profile),
+            });
+        }
+        return try builds.toOwnedSlice(allocator);
+    }
+
+    /// Parse `[provides] types`: one directory or an array of directories.
+    fn parseDeclaredTypes(allocator: std.mem.Allocator, value: toml.Value) ![]const []const u8 {
+        var dirs = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (dirs.items) |dir| allocator.free(dir);
+            dirs.deinit(allocator);
+        }
+        switch (value) {
+            .string => |s| {
+                if (!isSafeRelativePath(s)) return error.InvalidProvidesTypes;
+                try dirs.append(allocator, try allocator.dupe(u8, s));
+            },
+            .array => |arr| for (arr.items) |item| {
+                if (item != .string or !isSafeRelativePath(item.string)) return error.InvalidProvidesTypes;
+                try dirs.append(allocator, try allocator.dupe(u8, item.string));
+            },
+            else => return error.InvalidProvidesTypes,
+        }
+        return try dirs.toOwnedSlice(allocator);
     }
 
     /// Picks the first string-valued leaf out of a per-shell step table, e.g.
@@ -1682,6 +1808,9 @@ pub const MoonstoneToml = struct {
             if (provides_value.table.get("native_lib")) |native_lib_value| {
                 self.provides.native_lib = try parseDeclaredNativeLibraries(allocator, native_lib_value);
             }
+            if (provides_value.table.get("types")) |types_value| {
+                self.provides.types = try parseDeclaredTypes(allocator, types_value);
+            }
         }
 
         if (table.get("build")) |b| {
@@ -1710,6 +1839,9 @@ pub const MoonstoneToml = struct {
                             try build_cfg.env.put(allocator, try allocator.dupe(u8, entry.key_ptr.*), env_var);
                         }
                     }
+                }
+                if (b.table.get("lua_cmodule")) |cmodules| {
+                    build_cfg.lua_cmodule = try parseLuaCModuleBuilds(allocator, cmodules);
                 }
                 self.build = build_cfg;
             }
@@ -1919,6 +2051,8 @@ pub const MoonstoneToml = struct {
 
         for (self.provides.native_lib) |provision| provision.deinit(allocator);
         allocator.free(self.provides.native_lib);
+        for (self.provides.types) |dir| allocator.free(dir);
+        allocator.free(self.provides.types);
 
         for (self.dependencies.items) |dep| {
             var mut_dep = dep;
@@ -1945,6 +2079,8 @@ pub const MoonstoneToml = struct {
                 if (entry.value_ptr.default) |default| allocator.free(default);
             }
             build.env.deinit(allocator);
+            for (build.lua_cmodule) |entry| entry.deinit(allocator);
+            allocator.free(build.lua_cmodule);
         }
         for (self.orbits.items) |o| {
             allocator.free(o.name);
@@ -2079,6 +2215,25 @@ pub const MoonstoneToml = struct {
                     try writer.print("\n", .{});
                 }
             }
+            for (build.lua_cmodule) |entry| {
+                try writer.print("\n[[build.lua_cmodule]]\nname = ", .{});
+                try writeTomlString(writer, entry.name);
+                try writer.print("\nbuilder = ", .{});
+                try writeTomlString(writer, @tagName(entry.builder));
+                if (!std.mem.eql(u8, entry.manifest, "Cargo.toml")) {
+                    try writer.print("\nmanifest = ", .{});
+                    try writeTomlString(writer, entry.manifest);
+                }
+                if (!std.mem.eql(u8, entry.lib, entry.name)) {
+                    try writer.print("\nlib = ", .{});
+                    try writeTomlString(writer, entry.lib);
+                }
+                if (!std.mem.eql(u8, entry.profile, "release")) {
+                    try writer.print("\nprofile = ", .{});
+                    try writeTomlString(writer, entry.profile);
+                }
+                try writer.print("\n", .{});
+            }
         }
 
         if (self.registries.count() > 0) {
@@ -2111,6 +2266,15 @@ pub const MoonstoneToml = struct {
                 }
                 try writer.print("priority = {d}\n", .{value.priority});
             }
+        }
+
+        if (self.provides.types.len > 0) {
+            try writer.print("\n[provides]\ntypes = [", .{});
+            for (self.provides.types, 0..) |dir, i| {
+                if (i > 0) try writer.print(", ", .{});
+                try writeTomlString(writer, dir);
+            }
+            try writer.print("]\n", .{});
         }
 
         for (self.provides.native_lib) |provision| {
@@ -3280,6 +3444,85 @@ test "MoonstoneToml parses and round-trips declared native libraries" {
     try std.testing.expectEqual(@as(usize, 2), reparsed.provides.native_lib.len);
     try std.testing.expectEqualStrings("native/dist/libyogacore.dylib", reparsed.provides.native_lib[0].path);
     try std.testing.expectEqual(NativeLibraryLinkage.static, reparsed.provides.native_lib[1].linkage);
+}
+
+test "MoonstoneToml parses and round-trips Cargo-built Lua C modules and type stubs" {
+    const allocator = std.testing.allocator;
+    const toml_text =
+        \\manifest_version = 2
+        \\
+        \\[package]
+        \\name = "libsql"
+        \\version = "0.2.0"
+        \\kind = "lib"
+        \\
+        \\[interpreter]
+        \\name = "luajit"
+        \\version = "2.1"
+        \\abi = "5.1"
+        \\
+        \\[provides]
+        \\types = "types"
+        \\
+        \\[build.env]
+        \\CC = "cc"
+        \\
+        \\[[build.lua_cmodule]]
+        \\name = "libsql_native"
+        \\builder = "cargo"
+        \\
+        \\[[build.lua_cmodule]]
+        \\name = "pkg.fast"
+        \\builder = "cargo"
+        \\manifest = "native/fast/Cargo.toml"
+        \\lib = "pkg_fast"
+        \\profile = "dev"
+    ;
+
+    var mt = try MoonstoneToml.parse(allocator, toml_text);
+    defer mt.deinit(allocator);
+
+    const builds = mt.build.?.lua_cmodule;
+    try std.testing.expectEqual(@as(usize, 2), builds.len);
+    try std.testing.expectEqualStrings("libsql_native", builds[0].name);
+    try std.testing.expectEqualStrings("Cargo.toml", builds[0].manifest);
+    try std.testing.expectEqualStrings("libsql_native", builds[0].lib);
+    try std.testing.expectEqualStrings("release", builds[0].profile);
+    try std.testing.expectEqualStrings("native/fast/Cargo.toml", builds[1].manifest);
+    try std.testing.expectEqualStrings("pkg_fast", builds[1].lib);
+    try std.testing.expectEqualStrings("dev", builds[1].profile);
+    try std.testing.expectEqual(@as(usize, 1), mt.provides.types.len);
+    try std.testing.expectEqualStrings("types", mt.provides.types[0]);
+
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    try mt.serialize(allocator, &output.writer);
+    try output.writer.flush();
+
+    var reparsed = try MoonstoneToml.parse(allocator, output.writer.buffer[0..output.writer.end]);
+    defer reparsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), reparsed.build.?.lua_cmodule.len);
+    try std.testing.expectEqualStrings("pkg_fast", reparsed.build.?.lua_cmodule[1].lib);
+    try std.testing.expectEqualStrings("dev", reparsed.build.?.lua_cmodule[1].profile);
+    try std.testing.expectEqualStrings("cc", reparsed.build.?.env.get("CC").?.value.?);
+    try std.testing.expectEqualStrings("types", reparsed.provides.types[0]);
+}
+
+test "MoonstoneToml rejects malformed Lua C module builds and type directories" {
+    const allocator = std.testing.allocator;
+    const prefix =
+        \\[package]
+        \\name = "broken"
+        \\version = "0.1.0"
+        \\kind = "lib"
+        \\
+    ;
+    try std.testing.expectError(error.MissingBuildLuaCModuleBuilder, MoonstoneToml.parse(allocator, prefix ++ "\n[[build.lua_cmodule]]\nname = \"a\"\n"));
+    try std.testing.expectError(error.UnsupportedBuildLuaCModuleBuilder, MoonstoneToml.parse(allocator, prefix ++ "\n[[build.lua_cmodule]]\nname = \"a\"\nbuilder = \"make\"\n"));
+    try std.testing.expectError(error.InvalidBuildLuaCModuleName, MoonstoneToml.parse(allocator, prefix ++ "\n[[build.lua_cmodule]]\nname = \"a-b\"\nbuilder = \"cargo\"\n"));
+    try std.testing.expectError(error.InvalidBuildLuaCModuleManifest, MoonstoneToml.parse(allocator, prefix ++ "\n[[build.lua_cmodule]]\nname = \"a\"\nbuilder = \"cargo\"\nmanifest = \"../x/Cargo.toml\"\n"));
+    try std.testing.expectError(error.DuplicateBuildLuaCModule, MoonstoneToml.parse(allocator, prefix ++ "\n[[build.lua_cmodule]]\nname = \"a\"\nbuilder = \"cargo\"\n\n[[build.lua_cmodule]]\nname = \"a\"\nbuilder = \"cargo\"\n"));
+    try std.testing.expectError(error.InvalidProvidesTypes, MoonstoneToml.parse(allocator, prefix ++ "\n[provides]\ntypes = \"/abs\"\n"));
 }
 
 test "MoonstoneToml rejects malformed native library declarations" {
