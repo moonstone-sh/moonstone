@@ -491,6 +491,12 @@ pub const RegistryPushCommand = struct {
     registry: ?[]const u8 = null,
     descriptor: ?[]const u8 = null,
     blob: ?[]const u8 = null,
+    /// Several archives for a multi-artifact descriptor (one per target or
+    /// Lua ABI). Each is bound to the `[[artifacts]]` entry whose `hash`
+    /// equals the archive's BLAKE3, and that entry's url must already be its
+    /// content-addressed `blobs/b3/...` path. Set by `registry publish` when
+    /// `--artifact` is repeated.
+    blobs: []const []const u8 = &.{},
     update: bool = false,
     replace: bool = false,
     yes: bool = false,
@@ -525,6 +531,7 @@ pub const RegistryPushCommand = struct {
         defer ctx.allocator.free(desc_bytes);
         var parsed = try moonstone.domain.manifest.RemotePackageDescriptor.parse(ctx.allocator, desc_bytes);
         defer parsed.deinit(ctx.allocator);
+        if (self.blobs.len > 1) return RegistryPushMany.run(self, ctx, registry, descriptor, desc_bytes, &parsed);
         const rewritten = if (blob) |blob_path| blk: {
             const blob_bytes = try readFile(ctx.allocator, ctx.io, blob_path);
             defer ctx.allocator.free(blob_bytes);
@@ -579,6 +586,67 @@ pub const RegistryPushCommand = struct {
         const emitter = if (emitter_obj) |*e| e else null;
         try syncRegistry(ctx.allocator, ctx.io, ctx.stdout, emitter, registry, "local");
         if (emitter) |e| try e.terminate(ctx.io, parsed.package.name, "ok", .{ .version = parsed.package.version, .path = registry }) else try ctx.stdout.print("Pushed {s}@{s} to {s}.\n", .{ parsed.package.name, parsed.package.version, registry });
+    }
+};
+
+fn artifactUrlForBlob(parsed: *const moonstone.domain.manifest.RemotePackageDescriptor, blob_hash: []const u8) ?[]const u8 {
+    for (parsed.artifact) |artifact| {
+        if (std.mem.eql(u8, stripHashPrefix(artifact.hash), stripHashPrefix(blob_hash))) return artifact.url;
+    }
+    return null;
+}
+
+const RegistryPushMany = struct {
+    fn run(self: RegistryPushCommand, ctx: *router.Context, registry: []const u8, descriptor: []const u8, desc_bytes: []const u8, parsed: *const moonstone.domain.manifest.RemotePackageDescriptor) !void {
+        _ = descriptor;
+        // Validate every binding before writing anything.
+        for (self.blobs) |blob_path| {
+            const blob_bytes = try readFile(ctx.allocator, ctx.io, blob_path);
+            defer ctx.allocator.free(blob_bytes);
+            const blob_hash = try hashHexAlloc(ctx.allocator, blob_bytes);
+            defer ctx.allocator.free(blob_hash);
+            const url = artifactUrlForBlob(parsed, blob_hash) orelse {
+                moonstone.diagnostics.error_context.setFmt(ctx.allocator, "Archive {s} (b3:{s}) matches no [[artifacts]] hash in the descriptor.", .{ blob_path, stripHashPrefix(blob_hash) });
+                return error.ArtifactHashMismatch;
+            };
+            const blob_rel = try blobRelPath(ctx.allocator, blob_hash, fileExt(blob_path));
+            defer ctx.allocator.free(blob_rel);
+            if (!std.mem.eql(u8, url, blob_rel)) {
+                moonstone.diagnostics.error_context.setFmt(ctx.allocator, "The artifact with hash b3:{s} has url \"{s}\"; a local multi-artifact publish needs its content-addressed path \"{s}\".", .{ stripHashPrefix(blob_hash), url, blob_rel });
+                return error.ArtifactUrlMismatch;
+            }
+        }
+        const desc_abs = try descriptorPath(ctx.allocator, registry, parsed.package.name, parsed.package.version);
+        defer ctx.allocator.free(desc_abs);
+        const existing = readFile(ctx.allocator, ctx.io, desc_abs) catch |err| blk: {
+            if (err == error.FileNotFound) break :blk null;
+            return err;
+        };
+        defer if (existing) |bytes| ctx.allocator.free(bytes);
+        if (existing) |bytes| {
+            if (std.mem.eql(u8, bytes, desc_bytes) and !self.update) return error.PackageVersionAlreadyPublished;
+            if (!std.mem.eql(u8, bytes, desc_bytes)) {
+                if (!self.replace) return error.PackageVersionImmutable;
+                if (!self.yes) return error.ConfirmationRequired;
+            }
+        }
+        for (self.blobs) |blob_path| {
+            const blob_bytes = try readFile(ctx.allocator, ctx.io, blob_path);
+            defer ctx.allocator.free(blob_bytes);
+            const blob_hash = try hashHexAlloc(ctx.allocator, blob_bytes);
+            defer ctx.allocator.free(blob_hash);
+            const blob_rel = try blobRelPath(ctx.allocator, blob_hash, fileExt(blob_path));
+            defer ctx.allocator.free(blob_rel);
+            const blob_abs = try std.fs.path.join(ctx.allocator, &.{ registry, blob_rel });
+            defer ctx.allocator.free(blob_abs);
+            try copyFile(ctx.allocator, ctx.io, blob_path, blob_abs);
+        }
+        try mkdirp(ctx.io, dirname(desc_abs));
+        try writeFile(ctx.io, desc_abs, desc_bytes);
+        var emitter_obj = if (self.json) ndjson.Emitter.init(ctx.allocator, ctx.stdout, "registry-push") else null;
+        const emitter = if (emitter_obj) |*e| e else null;
+        try syncRegistry(ctx.allocator, ctx.io, ctx.stdout, emitter, registry, "local");
+        if (emitter) |e| try e.terminate(ctx.io, parsed.package.name, "ok", .{ .version = parsed.package.version, .path = registry, .artifacts = self.blobs.len }) else try ctx.stdout.print("Pushed {s}@{s} with {d} artifacts to {s}.\n", .{ parsed.package.name, parsed.package.version, self.blobs.len, registry });
     }
 };
 

@@ -7,6 +7,7 @@ const driver_mod = @import("../store/driver.zig");
 const semver = @import("../domain/semver.zig");
 const executable = @import("../platform/executable.zig");
 const linked_native_library = @import("linked_native_library.zig");
+const native_build = @import("native_build.zig");
 const package_root_mod = @import("package_root.zig");
 const error_context = @import("../diagnostics/error_context.zig");
 const flavor_mod = @import("../platform/flavor.zig");
@@ -1512,6 +1513,77 @@ pub fn link_project_env_at(
         }
     }
 
+    // 2b-bis. Build the Lua C modules declared in `[[build.lua_cmodule]]` by
+    // the project itself and by live-linked packages, for the host, and
+    // project them like artifact C modules (step 4b). See `native_build.zig`.
+    // Collect type-stub directories (`[provides] types`) from the same
+    // packages; they are linked under `share/types/` after the env is rebuilt.
+    var types_links = std.ArrayList(TypesLink).empty;
+    defer {
+        for (types_links.items) |entry| entry.deinit(allocator);
+        types_links.deinit(allocator);
+    }
+    {
+        const root_abs = try project_root.realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(root_abs);
+
+        const NativeSource = struct { name: []const u8, root: []const u8, role: @import("../domain/dependency_role.zig").DependencyRole };
+        var sources = std.ArrayList(NativeSource).empty;
+        defer sources.deinit(allocator);
+        try sources.append(allocator, .{ .name = project.name, .root = root_abs, .role = .runtime });
+        for (live_links) |live_link| {
+            const live_policy = live_link.role.getProjectionPolicy();
+            if (live_policy.metadata_only or !live_policy.link_cmodules_to_root) continue;
+            try sources.append(allocator, .{ .name = live_link.pkg_name, .root = live_link.source_path, .role = live_link.role });
+        }
+
+        for (sources.items) |source| {
+            try collectDeclaredTypes(allocator, io, source.name, source.root, &types_links);
+
+            if (!native_build.declaresModules(allocator, io, source.root)) continue;
+            const built = try native_build.buildDeclared(allocator, io, source.name, source.root, null);
+            defer built.deinit(allocator);
+            for (built.items) |module| {
+                if (cmod_map.get(module.name)) |existing| {
+                    if (!std.mem.eql(u8, existing.artifact_hash, source.root)) {
+                        error_context.setFmt(
+                            allocator,
+                            "Lua C module '{s}' is built by '{s}' and also provided by another selected dependency. Rename one module or drop one of the dependencies, then run 'moon sync'.",
+                            .{ module.name, source.name },
+                        );
+                        return error.ModuleConflict;
+                    }
+                    continue;
+                }
+                const key = try allocator.dupe(u8, module.name);
+                errdefer allocator.free(key);
+                const module_path = try allocator.dupe(u8, module.source_path);
+                errdefer allocator.free(module_path);
+                try cmod_map.put(allocator, key, .{
+                    .path = module_path,
+                    .artifact_hash = try allocator.dupe(u8, source.root),
+                    .role = source.role,
+                });
+            }
+        }
+
+        // Published artifacts carry stubs at `types/` in their payload.
+        for (projected_artifacts) |pa| {
+            const policy = pa.role.getProjectionPolicy();
+            if (policy.metadata_only or !policy.link_cmodules_to_root or pa.kind == .runtime) continue;
+            const art_path = if (pa.path) |p|
+                try allocator.dupe(u8, p)
+            else
+                (try index.get_artifact_path(pa.artifact_hash)) orelse continue;
+            defer allocator.free(art_path);
+            const types_dir = try std.fs.path.join(allocator, &.{ art_path, "files", "types" });
+            defer allocator.free(types_dir);
+            var probe = std.Io.Dir.cwd().openDir(io, types_dir, .{}) catch continue;
+            probe.close(io);
+            try appendTypesLink(allocator, &types_links, pa.name, "types", types_dir);
+        }
+    }
+
     // 2c. Record every projected package's real root before the environment is
     // rebuilt, so `run_env` can export it. See `package_root.zig`.
     var package_roots = std.ArrayList(package_root_mod.PackageRoot).empty;
@@ -1729,6 +1801,24 @@ pub fn link_project_env_at(
         defer dest_dir.close(io);
 
         try projectFile(io, dest_dir, target_path, dest_name);
+    }
+
+    // 4c. Type stubs for editors: share/types/<package>/<dir>. Never on
+    // LUA_PATH, so a `---@meta` stub cannot shadow the module it describes.
+    for (types_links.items) |link| {
+        const parent = std.fs.path.dirname(link.rel).?;
+        const parent_rel = try std.fmt.allocPrint(allocator, "share/types/{s}", .{parent});
+        defer allocator.free(parent_rel);
+        try env_dir.createDirPath(io, parent_rel);
+        var parent_dir = try env_dir.openDir(io, parent_rel, .{});
+        defer parent_dir.close(io);
+        const leaf = std.fs.path.basename(link.rel);
+        parent_dir.deleteFile(io, leaf) catch {};
+        parent_dir.symLink(io, link.source, leaf, .{ .is_directory = true }) catch |err| {
+            // Without symlink privilege on Windows the stubs are simply not
+            // projected; they are editor metadata, never runtime input.
+            if (!isWindowsProjectionSymlinkFallback(err)) return err;
+        };
     }
 
     // 4b-bis. Link runtime native libraries for the host dynamic loader.
@@ -2906,6 +2996,54 @@ test "scope closures permit pure Lua dependencies across ABI boundaries" {
     try std.testing.expect(!scopeArtifactAbiCompatible("lua51", "lua54", true));
     try std.testing.expect(scopeArtifactAbiCompatible("lua54", "lua54", true));
 }
+const TypesLink = struct {
+    /// Path under `share/types/`: `<package>/<dir basename>`.
+    rel: []const u8,
+    /// Absolute directory of `---@meta` files.
+    source: []const u8,
+
+    fn deinit(self: TypesLink, allocator: std.mem.Allocator) void {
+        allocator.free(self.rel);
+        allocator.free(self.source);
+    }
+};
+
+fn typesPackageDirName(package_name: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, package_name, '/')) |slash| package_name[slash + 1 ..] else package_name;
+}
+
+fn appendTypesLink(allocator: std.mem.Allocator, links: *std.ArrayList(TypesLink), package_name: []const u8, dir: []const u8, source: []const u8) !void {
+    const rel = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ typesPackageDirName(package_name), std.fs.path.basename(dir) });
+    errdefer allocator.free(rel);
+    for (links.items) |existing| {
+        if (std.mem.eql(u8, existing.rel, rel)) {
+            allocator.free(rel);
+            return;
+        }
+    }
+    try links.append(allocator, .{ .rel = rel, .source = try allocator.dupe(u8, source) });
+}
+
+/// `[provides] types` of a live package: each declared directory must exist.
+fn collectDeclaredTypes(allocator: std.mem.Allocator, io: std.Io, package_name: []const u8, package_root: []const u8, links: *std.ArrayList(TypesLink)) !void {
+    const manifest_path = try std.fs.path.join(allocator, &.{ package_root, "moonstone.toml" });
+    defer allocator.free(manifest_path);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, std.Io.Limit.limited(1024 * 1024)) catch return;
+    defer allocator.free(content);
+    var parsed = manifest.MoonstoneToml.parse(allocator, content) catch return;
+    defer parsed.deinit(allocator);
+    for (parsed.provides.types) |dir| {
+        const source = try std.fs.path.join(allocator, &.{ package_root, dir });
+        defer allocator.free(source);
+        var probe = std.Io.Dir.cwd().openDir(io, source, .{}) catch {
+            error_context.setFmt(allocator, "'{s}' declares type stubs in '{s}' ([provides] types), but {s} is not a directory.", .{ package_name, dir, source });
+            return error.DeclaredTypesMissing;
+        };
+        probe.close(io);
+        try appendTypesLink(allocator, links, package_name, dir, source);
+    }
+}
+
 fn luaCmoduleExtension() []const u8 {
     return switch (builtin.os.tag) {
         .windows => ".dll",

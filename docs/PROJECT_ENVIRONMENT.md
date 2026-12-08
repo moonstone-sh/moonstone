@@ -208,6 +208,85 @@ binary's dependency graph. See
 [`maintenance/native-library-projection-contract-2026-08-09.md`](maintenance/native-library-projection-contract-2026-08-09.md)
 for the full native-library boundary and its explicit non-goals.
 
+## Lua C modules built by cargo
+
+A package whose Lua C module is a Rust crate declares the build in its own
+manifest; `moon sync` runs it, so neither the package nor its consumers carry
+an install script:
+
+```toml
+[[build.lua_cmodule]]
+name = "libsql_native"      # the module name `require` sees
+builder = "cargo"           # the only builder so far
+manifest = "Cargo.toml"     # default; relative to the package, may not escape it
+lib = "libsql_native"       # cargo lib target; default: the module name
+profile = "release"         # default
+```
+
+- Builds run for the project itself and for every `path:`/`link:` dependency
+  whose modules are linked to the root. The command is
+  `cargo build --manifest-path <pkg>/<manifest> --lib --profile <profile>
+  --message-format=json-render-diagnostics`; Moonstone reads the cdylib path
+  from cargo's own messages, so cargo's incremental cache decides what is
+  rebuilt.
+- The result is projected like any C module, at
+  `.moonstone/env/lib/lua/<abi>/<name with dots as />.<so|dll>` (macOS uses
+  `.so` too, as Lua's default `package.cpath` expects). A name that another
+  package also provides is a `ModuleConflict`.
+- A failed build stops the sync and names the module, the package and the
+  command; cargo's diagnostics stay on stderr. A missing cargo is
+  `NativeBuilderNotFound`.
+- Published artifacts never build anything: `moon build` produces the files a
+  release archives, and the registry carries one artifact per target (below).
+
+`moon build [--target T] [--out DIR] [--json]` runs the same builds for one
+target (default: the host) and stages them at
+`DIR/<target>/lib/<module path>.<ext>` (default `dist/native`). `--target`
+takes a Moonstone target (`x86_64-windows-gnu`, `aarch64-macos`, ...), passed to
+cargo as the matching Rust triple; the cross toolchain (linker, C compiler) is
+the package's business, through cargo's usual `CARGO_TARGET_<TRIPLE>_LINKER`
+and `CC_<triple>` variables. `--json` prints a `moonstone:native-build:v1`
+record listing each module and its staged path.
+
+### Per-target artifacts
+
+A release for several targets is one descriptor with one `[[artifacts]]` entry
+per target, each with its own archive, `target`, `lua_abi` and provisions.
+Resolution picks the entry for the consumer's target and ABI; a foreign lock
+profile (`moon sync --target T`) records the entry for `T`. Publish all
+archives at once; each must match an entry's hash, and its `url` must be the
+content-addressed blob path:
+
+```bash
+moon registry --file ./registry publish --descriptor package.toml \
+  --artifact libsql-0.2.0-x86_64-linux-gnu.tar.gz \
+  --artifact libsql-0.2.0-aarch64-macos.tar.gz
+```
+
+Ballad's `registry.native_package` and `registry.release` write such a
+descriptor from `moon build` output.
+
+## Type stubs
+
+LuaLS stubs (`---@meta` files) must not sit on the `require` path: a stub named
+like a real module would shadow it. A package declares its stub directory:
+
+```toml
+[provides]
+types = "types"        # or a list: ["types", "more/types"]
+```
+
+Each declared directory of the project and of its path/link dependencies, and
+each `types/` directory inside a published artifact, is linked to
+`.moonstone/env/share/types/<package>/<dir>`. That tree is on neither
+`LUA_PATH` nor `LUA_CPATH`; point the editor at it:
+
+```json
+{ "workspace": { "library": [".moonstone/env/share/lua/5.1", ".moonstone/env/share/types"] } }
+```
+
+A declared directory that does not exist fails the sync (`DeclaredTypesMissing`).
+
 ## Flavors: one package for several Luas
 
 A *flavor* is what Lua source can observe about where it runs: the language

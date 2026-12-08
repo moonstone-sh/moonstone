@@ -58,6 +58,13 @@ output.module = "mylib"
 output.path = "mylib.so"
 ```
 
+### Strategy 3: Built with cargo, one artifact per target
+A Rust crate declared with `[[build.lua_cmodule]]` is built by `moon sync` in a
+working tree and by `moon build --target T` for releases. Archive each target's
+output, describe every archive as its own `[[artifacts]]` entry in one
+descriptor, and publish them together with repeated `--artifact` flags. See
+[Lua C modules built by cargo](PROJECT_ENVIRONMENT.md#lua-c-modules-built-by-cargo).
+
 ### Pure-Lua libraries
 
 A source-only Lua library should normally publish **one package version** with
@@ -414,6 +421,8 @@ trailing colon for administrative operations:
 moon registry init --file ./packages --name internal
 moon registry internal: sync
 moon registry internal: publish --descriptor package.toml --artifact app.tar.gz
+# one descriptor, one archive per target
+moon registry internal: publish --descriptor package.toml --artifact app-linux.tar.gz --artifact app-macos.tar.gz
 moon registry internal: doctor
 ```
 
