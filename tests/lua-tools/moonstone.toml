@@ -19,6 +19,6 @@ abi = "5.4"
 generate-sandbox = 'lua src/moon-tools.lua generate-sandbox "$@"'
 registry-builder = 'lua src/moon-tools.lua registry-builder "$@"'
 generate-mock-rocks = 'lua src/moon-tools.lua generate-mock-rocks "$@"'
-tool = 'lua src/moon-tools.lua "$@"'
+tool = 'lua src/moon-tools.lua'
 registry-verify = 'lua src/moon-tools.lua registry-verify "$@"'
 fetch-registry-artifacts = 'lua src/moon-tools.lua fetch-registry-artifacts "$@"'
