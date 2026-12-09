@@ -477,6 +477,12 @@ const RocksJob = struct {
     result: ?moonstone.resolution.candidate.ResolvedArtifact = null,
     missing_external_paths: ?external_dependency.MissingPaths = null,
     err: ?anyerror = null,
+    /// Needed only by tools that run on another Lua ABI than this pool
+    /// builds for: if it turns out to build native code, leave it to the
+    /// tools' own pool instead of realizing it for this ABI.
+    defer_if_native: bool = false,
+    /// Left unrealized by this pool (see `defer_if_native`).
+    deferred: bool = false,
 
     fn deinit(self: *RocksJob, allocator: std.mem.Allocator) void {
         if (self.prepared) |*prepared| prepared.deinit(allocator);
@@ -1411,6 +1417,7 @@ const RocksPool = struct {
         }
 
         for (self.jobs, 0..) |*job, index| {
+            if (job.deferred) continue;
             const preparation_leader = job.preparation_leader orelse continue;
             if (preparation_leader == index) continue;
 
@@ -1458,9 +1465,32 @@ const RocksPool = struct {
         };
         try scheduler.execute(jobs);
 
+        self.deferNativeJobs();
         try self.selectMaterializationLeaders();
         try self.materializeDependencyWaves(jobs);
         try self.completeFollowers();
+    }
+
+    /// A rock that only tools on another Lua ABI need is realized by those
+    /// tools' pool when it builds native code: realizing it for this pool's
+    /// ABI is wasted work, and can fail when the C sources target only the
+    /// tool's Lua. Pure-Lua rocks stay here, as before.
+    fn deferNativeJobs(self: *RocksPool) void {
+        for (self.jobs) |*job| {
+            if (!job.defer_if_native or job.err != null) continue;
+            const native = if (job.result != null)
+                true // a binary rock: compiled for one ABI
+            else if (job.prepared) |*prepared| switch (prepared.*) {
+                .source => |*source| source.buildsNativeCode(),
+                .binary => true,
+            } else false;
+            if (!native) continue;
+            if (job.result) |result| result.deinit(self.allocator);
+            job.result = null;
+            if (job.prepared) |*prepared| prepared.deinit(self.allocator);
+            job.prepared = null;
+            job.deferred = true;
+        }
     }
 
     const MaterializationWave = struct {
@@ -1485,6 +1515,10 @@ const RocksPool = struct {
             for (self.jobs, 0..) |*job, index| {
                 if (!pending[index]) continue;
 
+                if (job.deferred) {
+                    pending[index] = false;
+                    continue;
+                }
                 if (job.result != null) {
                     pending[index] = false;
                     continue;
@@ -1527,6 +1561,8 @@ const RocksPool = struct {
     fn materializationDependenciesReady(self: *RocksPool, idx: usize) !bool {
         for (self.jobs[idx].scope_dependency_names) |dependency_name| {
             if (self.findJob(dependency_name)) |dependency_index| {
+                // Realized later, for the tools that need it.
+                if (self.jobs[dependency_index].deferred) continue;
                 const leader = self.jobs[dependency_index].materialization_leader orelse dependency_index;
                 if (self.jobs[leader].result == null) return false;
             } else if (self.buildArtifactFor(dependency_name) == null) {
@@ -2645,6 +2681,11 @@ pub const SyncCommand = struct {
         const can_replay_lock = !self.update and !self.reconcile and !path_sources_need_migration and existing_lock.version == 3 and selected_profile != null and replay_entries.items.len > 0 and lock_runtime_matches and lock_deps_match and lock_target_state == .compatible;
         const replay_lock = self.locked or can_replay_lock;
 
+        // Realizations made for tools on another Lua ABI than the project's
+        // (see `ForeignScopePlan`): replayed from the lock, or realized below.
+        var scoped = ScopedRealizations{};
+        defer scoped.deinit(allocator);
+
         if (replay_lock) {
             // Lockfile replay mode: bypass PubGrub and retrieve exact artifacts by hash.
             // This is the default fast path; use --update to ask PubGrub for the newest
@@ -2661,7 +2702,18 @@ pub const SyncCommand = struct {
                 for (locked_replay_jobs.items) |*job| job.deinit(allocator);
                 locked_replay_jobs.deinit(allocator);
             }
+            // Tool-scoped realizations are built on their tool's interpreter,
+            // which is itself part of this replay: they follow it.
+            var scoped_replay_jobs = std.ArrayList(LockedReplayJob).empty;
+            defer {
+                for (scoped_replay_jobs.items) |*job| job.deinit(allocator);
+                scoped_replay_jobs.deinit(allocator);
+            }
             for (replay_entries.items) |entry| {
+                if (entry.scopes.len > 0) {
+                    try scoped_replay_jobs.append(allocator, .{ .entry = entry });
+                    continue;
+                }
                 const is_link = std.mem.eql(u8, entry.artifact_hash, "link");
                 const is_path = std.mem.eql(u8, entry.artifact_hash, "path");
                 // Keyed on source_kind, not artifact_hash: the sentinel is a
@@ -2794,6 +2846,73 @@ pub const SyncCommand = struct {
                 const candidate = job.result orelse return error.LockedReplayMissingResult;
                 try solution.put(allocator, try allocator.dupe(u8, job.entry.name), candidate);
                 job.result = null;
+            }
+
+            for (scoped_replay_jobs.items) |*job| {
+                const entry = job.entry;
+                const owner_name = entry.scopes[0];
+                const owner = solutionPackage(&solution, owner_name) orelse {
+                    moonstone.diagnostics.error_context.setFmt(allocator, "moonstone.lock realizes {s}@{s} for tool {s}, which the lock does not contain. Run `moon sync` to refresh the lockfile.", .{ entry.name, entry.version, owner_name });
+                    return error.LockfileOutOfSync;
+                };
+                const owner_runtime_spec = blk: {
+                    if (owner.runtime) |runtime| if (isResolvableRuntimeSpec(runtime)) break :blk try allocator.dupe(u8, runtime);
+                    break :blk try runtimeSpecFromStoredArtifact(allocator, io, idx, owner.artifact_hash);
+                } orelse {
+                    moonstone.diagnostics.error_context.setFmt(allocator, "Tool {s} declares no interpreter, but moonstone.lock realizes {s}@{s} for its own Lua ABI {s}. Run `moon sync` to refresh the lockfile.", .{ owner.name, entry.name, entry.version, entry.lua_abi });
+                    return error.LockfileOutOfSync;
+                };
+                defer allocator.free(owner_runtime_spec);
+                const scope_runtime = try scopeRuntimeFor(allocator, io, env, &solution, .{ .solution = &solution }, owner_runtime_spec, entry.lua_abi) orelse {
+                    moonstone.diagnostics.error_context.setFmt(allocator, "The interpreter {s} of tool {s} is missing from moonstone.lock; it is needed to replay {s}@{s}. Run `moon sync` to refresh the lockfile.", .{ owner_runtime_spec, owner.name, entry.name, entry.version });
+                    return error.LockfileOutOfSync;
+                };
+                defer scope_runtime.deinit(allocator);
+
+                try queueLockedReplayInventory(allocator, task_reporter, lock_target, entry, false);
+                var mutex_alloc = MutexAllocator{ .parent = allocator, .io = io };
+                var pool = LockedReplayPool{
+                    .allocator = mutex_alloc.allocator(),
+                    .io = io,
+                    .env = env,
+                    .index_db_path_z = index_db_path_z,
+                    .registries = registries,
+                    .provider_options = scope_runtime.options(provider_impl.options),
+                    .lua_exe = scope_runtime.lua_exe orelse host_rockspec_parser,
+                    .targets = targets.items,
+                    .target = lock_target,
+                    .jobs = job[0..1],
+                    .policy = .{
+                        .offline = self.offline,
+                        .allow_remote_artifacts = true,
+                        .allow_source_rematerialization = true,
+                    },
+                    .wctx = switch (backend) {
+                        .direct => null,
+                        .queue => |w| w,
+                        .silent => null,
+                    },
+                    .reporter = task_reporter,
+                };
+                try pool.execute(1);
+                if (job.err) |err| return err;
+                const candidate = job.result orelse return error.LockedReplayMissingResult;
+                job.result = null;
+                if (candidate.local_path == null) {
+                    candidate.deinit(allocator);
+                    return error.LockedReplayMissingResult;
+                }
+                const primary = solutionPackage(&solution, entry.name) == null;
+                const realization = scoped.add(allocator, entry.name, candidate.artifact_hash, entry.lua_abi, primary) catch |err| {
+                    candidate.deinit(allocator);
+                    return err;
+                };
+                for (entry.scopes) |scope| try realization.addOwner(allocator, scope);
+                if (primary) {
+                    try solution.put(allocator, try allocator.dupe(u8, entry.name), candidate);
+                } else {
+                    realization.candidate = candidate;
+                }
             }
 
             report.requested_targets = replay_entries.items.len;
@@ -3206,6 +3325,14 @@ pub const SyncCommand = struct {
             }
         }
 
+        // Tools on another Lua ABI than the project's, and what only they need.
+        // Their scopes exist only in a host environment.
+        var foreign_plan = if (target_is_host)
+            try computeForeignScopePlan(allocator, io, idx, &mt, &solution, &dep_graph, .{ .solution = &solution }, active_lua_abi)
+        else
+            ForeignScopePlan{};
+        defer foreign_plan.deinit(allocator);
+
         // 3. Materialize all chosen artifacts
         const materialize_started_ns = nowNs(io);
         profile_span = profiler.now();
@@ -3254,7 +3381,7 @@ pub const SyncCommand = struct {
                     try download_jobs.append(allocator, .{ .pkg = entry.value_ptr });
                     try job_map.put(try allocator.dupe(u8, entry.key_ptr.*), download_jobs.items.len - 1);
                 } else if (!replay_lock and p.location == .remote and p.origin == .luarocks and p.local_path == null) {
-                    var job = RocksJob{ .pkg = entry.value_ptr };
+                    var job = RocksJob{ .pkg = entry.value_ptr, .defer_if_native = foreign_plan.toolOnly(p.name) };
                     job.build_dependency_names = try collectSolvedRocksDependencyNames(
                         allocator,
                         provider_impl.store_dependency_origins.items,
@@ -3407,6 +3534,131 @@ pub const SyncCommand = struct {
                 job.pkg.*.location = .local_store;
                 job.result = null;
                 report.materializations += 1;
+            }
+        }
+
+        // Native rocks only tools on another Lua ABI need were left out of the
+        // pool above: realize them on the first such tool's interpreter.
+        for (foreign_plan.owners.items, 0..) |owner, owner_index| {
+            var group = std.ArrayList(RocksJob).empty;
+            defer {
+                for (group.items) |*job| job.deinit(allocator);
+                group.deinit(allocator);
+            }
+            for (rocks_jobs.items) |*job| {
+                if (!job.deferred) continue;
+                const owners_of = foreign_plan.ownersOf(job.pkg.name);
+                if (owners_of.len == 0 or owners_of[0] != owner_index) continue;
+                try group.append(allocator, .{
+                    .pkg = job.pkg,
+                    .build_dependency_names = job.build_dependency_names,
+                    .scope_dependency_names = job.scope_dependency_names,
+                });
+                job.build_dependency_names = &.{};
+                job.scope_dependency_names = &.{};
+            }
+            if (group.items.len == 0) continue;
+
+            const materialized = MaterializedLookup{ .solution = &solution, .job_map = &job_map, .download_jobs = download_jobs.items };
+            const scope_runtime = try scopeRuntimeFor(allocator, io, env, &solution, materialized, owner.runtime_spec, owner.abi) orelse {
+                moonstone.diagnostics.error_context.setFmt(allocator, "Tool {s} runs on {s}, which was not resolved with it; its native dependencies cannot be built for its Lua ABI {s}.", .{ owner.name, owner.runtime_spec, owner.abi });
+                return error.IsolatedRuntimeResolutionFailed;
+            };
+            defer scope_runtime.deinit(allocator);
+            if (!self.json) backend.phase("Building {d} native package{s} for {s} on Lua {s}...", .{ group.items.len, if (group.items.len == 1) "" else "s", owner.name, owner.abi });
+
+            var mutex_alloc = MutexAllocator{ .parent = allocator, .io = io };
+            const safe_allocator = mutex_alloc.allocator();
+            var pool = RocksPool{
+                .allocator = safe_allocator,
+                .io = io,
+                .env = env,
+                .jobs = group.items,
+                .selected = &solution,
+                .downloaded = download_jobs.items,
+                .target = lock_target,
+                .options = scope_runtime.options(.{
+                    .on_event = on_resolve_cb,
+                    .on_event_context = on_resolve_ctx,
+                    .offline = self.offline,
+                    .lua_exe = provider_impl.lua_exe orelse host_rockspec_parser,
+                    .build_env = build_env,
+                    .target = lock_target,
+                }),
+                .wctx = switch (backend) {
+                    .direct => null,
+                    .queue => |w| w,
+                    .silent => null,
+                },
+                .reporter = task_reporter,
+                .preparation_coordinator = moonstone.realization.request_coordinator.RequestCoordinator.init(safe_allocator),
+                .request_coordinator = moonstone.realization.request_coordinator.RequestCoordinator.init(safe_allocator),
+            };
+            defer pool.deinit();
+            pool.execute(jobs) catch |err| {
+                for (pool.jobs) |*job| {
+                    if (job.missing_external_paths) |missing_paths| {
+                        if (ctx.error_detail) |*old| old.deinit(allocator);
+                        ctx.error_detail = .{ .external_dependency_paths = missing_paths };
+                        job.missing_external_paths = null;
+                        break;
+                    }
+                }
+                return err;
+            };
+            for (group.items) |*job| {
+                if (job.err) |err| {
+                    ctx.error_detail = .{ .message = .{ .msg = try std.fmt.allocPrint(allocator, "Failed to materialize {s} for {s} (Lua {s}): {s}", .{ job.pkg.name, owner.name, owner.abi, @errorName(err) }) } };
+                    return err;
+                }
+                const result = job.result orelse continue;
+                job.result = null;
+                job.pkg.*.deinit(allocator);
+                job.pkg.* = result;
+                job.pkg.*.location = .local_store;
+                report.materializations += 1;
+                const realization = try scoped.add(allocator, job.pkg.name, job.pkg.artifact_hash, owner.abi, true);
+                realization.new_in_lock = true;
+                for (foreign_plan.ownersOf(job.pkg.name)) |other_index| {
+                    const other = foreign_plan.owners.items[other_index];
+                    if (moonstone.resolution.options.runtimeAbiMatches(owner.abi, other.abi)) try realization.addOwner(allocator, other.name);
+                }
+            }
+        }
+
+        // The solver may also have picked, from the store, a realization of
+        // such a rock for the project's ABI (a previous sync made it). Only
+        // tools on another ABI need it: realize it on their interpreter
+        // instead of keeping one nothing can load.
+        if (!replay_lock) {
+            const materialized = MaterializedLookup{ .solution = &solution, .job_map = &job_map, .download_jobs = download_jobs.items };
+            for (solution.keys(), solution.values()) |key, *pkg| {
+                if (pkg.location == .remote or !foreign_plan.toolOnly(key)) continue;
+                if (scoped.primaryFor(pkg.name, pkg.artifact_hash) != null) continue;
+                const location = materialized.find(key) orelse continue;
+                const stored = try storedCompatAt(allocator, io, location.path) orelse continue;
+                defer stored.deinit(allocator);
+                if (!stored.native or !stored.rocks) continue;
+                const owner = foreign_plan.owners.items[foreign_plan.ownersOf(key)[0]];
+                if (moonstone.resolution.options.runtimeAbiMatches(owner.abi, if (stored.lua_abi.len > 0) stored.lua_abi else active_lua_abi)) continue;
+                const scope_runtime = try scopeRuntimeFor(allocator, io, env, &solution, materialized, owner.runtime_spec, owner.abi) orelse continue;
+                defer scope_runtime.deinit(allocator);
+                if (!self.json) backend.phase("Building {s}@{s} for {s} on Lua {s}...", .{ pkg.name, pkg.version, owner.name, owner.abi });
+                const candidate = realizeRockForScope(allocator, io, env, pkg, &scope_runtime, provider_impl.options) catch |err| {
+                    if (ctx.error_detail == null) {
+                        ctx.error_detail = .{ .message = .{ .msg = try std.fmt.allocPrint(allocator, "Failed to materialize {s} for {s} (Lua {s}): {s}", .{ pkg.name, owner.name, owner.abi, @errorName(err) }) } };
+                    }
+                    return err;
+                };
+                pkg.deinit(allocator);
+                pkg.* = candidate;
+                report.materializations += 1;
+                const realization = try scoped.add(allocator, pkg.name, pkg.artifact_hash, owner.abi, true);
+                realization.new_in_lock = true;
+                for (foreign_plan.ownersOf(key)) |other_index| {
+                    const other = foreign_plan.owners.items[other_index];
+                    if (moonstone.resolution.options.runtimeAbiMatches(owner.abi, other.abi)) try realization.addOwner(allocator, other.name);
+                }
             }
         }
 
@@ -3861,6 +4113,93 @@ pub const SyncCommand = struct {
             );
         }
 
+        // A native package a foreign scope reaches that is realized only for
+        // another Lua ABI (the project's own, or a lock written before tool
+        // scopes had their own realizations) gets a second realization on the
+        // tool's interpreter, linked into that tool's scope only.
+        var lock_gains_scoped_realizations = false;
+        {
+            // Download results were released by the loop above; the
+            // projections carry their paths.
+            const materialized = MaterializedLookup{ .solution = &solution, .projected = projected_artifacts.items };
+            for (foreign_plan.owners.items, 0..) |owner, owner_index| {
+                for (foreign_plan.needs.keys(), foreign_plan.needs.values()) |needed_name, owner_indexes| {
+                    if (std.mem.indexOfScalar(usize, owner_indexes.items, owner_index) == null) continue;
+                    if (scoped.findCompatible(needed_name, owner.abi)) |realization| {
+                        try realization.addOwner(allocator, owner.name);
+                        continue;
+                    }
+                    const pkg = solutionPackage(&solution, needed_name) orelse continue;
+                    if (std.mem.eql(u8, pkg.artifact_hash, "link") or std.mem.eql(u8, pkg.artifact_hash, "path")) continue;
+                    const location = materialized.find(pkg.name) orelse continue;
+                    const stored = try storedCompatAt(allocator, io, location.path) orelse continue;
+                    defer stored.deinit(allocator);
+                    if (!stored.native) continue;
+                    const realized_abi = if (stored.lua_abi.len > 0) stored.lua_abi else pkg.lua_abi orelse active_lua_abi;
+                    if (moonstone.resolution.options.runtimeAbiMatches(owner.abi, realized_abi)) continue;
+
+                    if (self.locked) {
+                        moonstone.diagnostics.error_context.setFmt(
+                            allocator,
+                            "moonstone.lock realizes the native package {s}@{s} only for Lua {s}, but tool {s} runs on Lua {s}. Run `moon sync` to add the tool's own realization.",
+                            .{ pkg.name, pkg.version, realized_abi, owner.name, owner.abi },
+                        );
+                        return error.LockfileOutOfSync;
+                    }
+                    const is_rocks = stored.rocks or switch (pkg.origin) {
+                        .luarocks => true,
+                        else => false,
+                    };
+                    if (!is_rocks) {
+                        moonstone.diagnostics.error_context.setFmt(
+                            allocator,
+                            "{s}@{s} is a native dependency of tool {s}, which runs on Lua {s}, but it is realized only for Lua {s}. Moonstone realizes LuaRocks packages for a tool's own Lua ABI; publish an artifact of {s} for Lua {s}.",
+                            .{ pkg.name, pkg.version, owner.name, owner.abi, realized_abi, pkg.name, owner.abi },
+                        );
+                        return error.ScopeDependencyAbiMismatch;
+                    }
+                    const scope_runtime = try scopeRuntimeFor(allocator, io, env, &solution, materialized, owner.runtime_spec, owner.abi) orelse {
+                        moonstone.diagnostics.error_context.setFmt(allocator, "Tool {s} runs on {s}, which was not resolved with it; its native dependency {s} cannot be built for its Lua ABI {s}.", .{ owner.name, owner.runtime_spec, pkg.name, owner.abi });
+                        return error.IsolatedRuntimeResolutionFailed;
+                    };
+                    defer scope_runtime.deinit(allocator);
+                    if (!self.json) backend.phase("Building {s}@{s} for {s} on Lua {s}...", .{ pkg.name, pkg.version, owner.name, owner.abi });
+
+                    const candidate = realizeRockForScope(allocator, io, env, pkg, &scope_runtime, provider_impl.options) catch |err| {
+                        if (ctx.error_detail == null) {
+                            ctx.error_detail = .{ .message = .{ .msg = try std.fmt.allocPrint(allocator, "Failed to materialize {s} for {s} (Lua {s}): {s}", .{ pkg.name, owner.name, owner.abi, @errorName(err) }) } };
+                        }
+                        return err;
+                    };
+                    const realization = scoped.add(allocator, pkg.name, candidate.artifact_hash, owner.abi, false) catch |err| {
+                        candidate.deinit(allocator);
+                        return err;
+                    };
+                    realization.candidate = candidate;
+                    realization.new_in_lock = true;
+                    try realization.addOwner(allocator, owner.name);
+                    report.materializations += 1;
+                    if (replay_lock) lock_gains_scoped_realizations = true;
+                }
+            }
+        }
+        for (projected_artifacts.items) |*artifact| {
+            const realization = scoped.primaryFor(artifact.name, artifact.artifact_hash) orelse continue;
+            artifact.scoped = true;
+            if (artifact.lua_abi) |abi| allocator.free(abi);
+            artifact.lua_abi = try allocator.dupe(u8, realization.abi);
+        }
+        for (scoped.items.items) |*realization| {
+            if (realization.primary) continue;
+            if (realization.candidate) |*candidate| {
+                var artifact = try projectedArtifactFromPkg(allocator, &mt, candidate, candidate.local_path, candidate.artifact_hash, .tool);
+                if (artifact.lua_abi) |abi| allocator.free(abi);
+                artifact.lua_abi = try allocator.dupe(u8, realization.abi);
+                artifact.scoped = true;
+                try projected_artifacts.append(allocator, artifact);
+            }
+        }
+
         report.materialize_ms = elapsedMs(io, materialize_started_ns);
         profiler.spanCount("sync.materialize", profile_span, "packages", solution.count());
         if (emitter) |e| {
@@ -3874,6 +4213,18 @@ pub const SyncCommand = struct {
         }
 
         if (!replay_lock) {
+            for (next_lock.packages.items[new_realization_start..]) |*entry| {
+                const realization = scoped.primaryFor(entry.name, entry.artifact_hash) orelse continue;
+                if (entry.scopes.len == 0) entry.scopes = try realization.lockScopes(allocator);
+                allocator.free(entry.lua_abi);
+                entry.lua_abi = try allocator.dupe(u8, realization.abi);
+            }
+            for (scoped.items.items) |*realization| {
+                if (realization.primary or !realization.new_in_lock) continue;
+                if (realization.candidate) |*candidate| {
+                    try next_lock.packages.append(allocator, try scopedLockEntry(allocator, io, candidate, candidate.local_path orelse continue, candidate.artifact_hash, realization, active_lua_abi, lock_target, &existing_lock));
+                }
+            }
             for (next_lock.packages.items[new_realization_start..]) |*entry| {
                 entry.realization_hash = try moonstone.domain.lockfile.computeRealizationHash(allocator, entry.*);
             }
@@ -3906,6 +4257,54 @@ pub const SyncCommand = struct {
             try next_lock.serialize(allocator, &aw.writer);
 
             // Publish a complete lockfile or keep the previous one intact.
+            var lock_file = try std.Io.Dir.cwd().createFileAtomic(io, "moonstone.lock", .{ .replace = true });
+            defer lock_file.deinit(io);
+            try lock_file.file.writeStreamingAll(io, aw.written());
+            try lock_file.replace(io);
+        } else if (lock_gains_scoped_realizations) {
+            // A replayed lock that predates the tool-scoped realizations it
+            // needs: record them in the replayed profile, leaving the rest as is.
+            const profile = selected_profile orelse return error.LockfileOutOfSync;
+            const first_new = next_lock.packages.items.len;
+            for (scoped.items.items) |*realization| {
+                if (realization.primary or !realization.new_in_lock) continue;
+                if (realization.candidate) |*candidate| {
+                    try next_lock.packages.append(allocator, try scopedLockEntry(allocator, io, candidate, candidate.local_path orelse continue, candidate.artifact_hash, realization, active_lua_abi, lock_target, &existing_lock));
+                }
+            }
+            for (next_lock.packages.items[first_new..]) |*entry| {
+                entry.realization_hash = try moonstone.domain.lockfile.computeRealizationHash(allocator, entry.*);
+            }
+            {
+                var updated = try profile.clone(allocator);
+                var refs = std.ArrayList(moonstone.domain.resolution_profile.ProfilePackageRef).empty;
+                refs.appendSlice(allocator, updated.packages) catch |err| {
+                    updated.deinit(allocator);
+                    return err;
+                };
+                if (updated.packages.len > 0) allocator.free(updated.packages);
+                updated.packages = &.{};
+                errdefer {
+                    for (refs.items) |reference| reference.deinit(allocator);
+                    refs.deinit(allocator);
+                    updated.deinit(allocator);
+                }
+                for (next_lock.packages.items[first_new..]) |entry| {
+                    try refs.append(allocator, try (moonstone.domain.resolution_profile.ProfilePackageRef{
+                        .package_name = entry.name,
+                        .package_version = entry.version,
+                        .realization_hash = entry.realization_hash,
+                    }).clone(allocator));
+                }
+                updated.packages = try refs.toOwnedSlice(allocator);
+                try next_lock.upsertProfile(updated);
+            }
+            next_lock.deduplicateRealizations();
+            try next_lock.validateProfiles();
+            next_lock.pruneUnreferencedRealizations();
+            var aw = std.Io.Writer.Allocating.init(allocator);
+            defer aw.deinit();
+            try next_lock.serialize(allocator, &aw.writer);
             var lock_file = try std.Io.Dir.cwd().createFileAtomic(io, "moonstone.lock", .{ .replace = true });
             defer lock_file.deinit(io);
             try lock_file.file.writeStreamingAll(io, aw.written());
@@ -4328,11 +4727,16 @@ test "path lock migration rehashes retained profile references" {
     try replay.validateProfiles();
 }
 
+/// The profile's own realization of `name`; a tool-scoped realization only
+/// when the package has no other (see `LockEntry.scopes`).
 fn findReplayEntry(entries: []const *const moonstone.domain.lockfile.LockEntry, name: []const u8) ?*const moonstone.domain.lockfile.LockEntry {
+    var scoped: ?*const moonstone.domain.lockfile.LockEntry = null;
     for (entries) |entry| {
-        if (packageNamesMatch(entry.name, name)) return entry;
+        if (!packageNamesMatch(entry.name, name)) continue;
+        if (entry.scopes.len == 0) return entry;
+        if (scoped == null) scoped = entry;
     }
-    return null;
+    return scoped;
 }
 
 fn lockedRuntimeEntry(
@@ -4828,6 +5232,529 @@ fn resolveAndMaterializeRuntime(
             },
         },
     }
+}
+
+// ── Tool scopes on another Lua ABI ────────────────────────────────────────
+//
+// A tool that declares its own interpreter (an isolated runtime) whose Lua ABI
+// differs from the project's owns a "foreign" scope. Pure-Lua packages of its
+// closure are shared with the project as before. A package that builds native
+// code (a LuaRocks C module) is realized for the tool's own interpreter
+// instead: only for it when nothing on the project's ABI needs the package,
+// and as a second, tool-scoped realization (`LockEntry.scopes`) when both do.
+
+const ForeignScopeOwner = struct {
+    name: []const u8,
+    /// Normalized Lua ABI of the owner's interpreter ("5.4").
+    abi: []const u8,
+    runtime_spec: []const u8,
+};
+
+const ForeignScopePlan = struct {
+    owners: std.ArrayList(ForeignScopeOwner) = .empty,
+    /// Lower-cased names of packages something on the project's ABI reaches.
+    project_needed: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Lower-cased package name -> indexes into `owners` whose closure has it.
+    needs: std.StringArrayHashMapUnmanaged(std.ArrayList(usize)) = .empty,
+
+    fn deinit(self: *ForeignScopePlan, allocator: std.mem.Allocator) void {
+        for (self.owners.items) |owner| {
+            allocator.free(owner.name);
+            allocator.free(owner.abi);
+            allocator.free(owner.runtime_spec);
+        }
+        self.owners.deinit(allocator);
+        for (self.project_needed.keys()) |key| allocator.free(key);
+        self.project_needed.deinit(allocator);
+        for (self.needs.keys(), self.needs.values()) |key, *value| {
+            allocator.free(key);
+            value.deinit(allocator);
+        }
+        self.needs.deinit(allocator);
+    }
+
+    fn ownerIndex(self: *const ForeignScopePlan, name: []const u8) ?usize {
+        for (self.owners.items, 0..) |owner, index| {
+            if (std.ascii.eqlIgnoreCase(owner.name, name)) return index;
+        }
+        return null;
+    }
+
+    fn ownersOf(self: *const ForeignScopePlan, name: []const u8) []const usize {
+        for (self.needs.keys(), self.needs.values()) |key, value| {
+            if (std.ascii.eqlIgnoreCase(key, name)) return value.items;
+        }
+        return &.{};
+    }
+
+    fn projectNeeds(self: *const ForeignScopePlan, name: []const u8) bool {
+        for (self.project_needed.keys()) |key| {
+            if (std.ascii.eqlIgnoreCase(key, name)) return true;
+        }
+        return false;
+    }
+
+    /// Only tools on another Lua ABI need this package.
+    fn toolOnly(self: *const ForeignScopePlan, name: []const u8) bool {
+        return self.ownersOf(name).len > 0 and !self.projectNeeds(name);
+    }
+};
+
+fn lowerDup(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    const copy = try allocator.dupe(u8, value);
+    for (copy) |*byte| byte.* = std.ascii.toLower(byte.*);
+    return copy;
+}
+
+fn solutionPackage(solution: *const ResolvedSolution, name: []const u8) ?*moonstone.resolution.candidate.ResolvedArtifact {
+    for (solution.keys(), solution.values()) |key, *value| {
+        if (std.ascii.eqlIgnoreCase(key, name)) return value;
+    }
+    return null;
+}
+
+fn bareRuntimeName(name: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, name, "moonstone/")) name["moonstone/".len..] else name;
+}
+
+const StoredCompat = struct {
+    runtime_version: []const u8,
+    lua_abi: []const u8,
+    native: bool,
+    rocks: bool,
+
+    fn deinit(self: StoredCompat, allocator: std.mem.Allocator) void {
+        allocator.free(self.runtime_version);
+        allocator.free(self.lua_abi);
+    }
+};
+
+/// The compatibility facts of a materialized artifact directory.
+fn storedCompatAt(allocator: std.mem.Allocator, io: std.Io, artifact_path: []const u8) !?StoredCompat {
+    const manifest_path = try std.fs.path.join(allocator, &.{ artifact_path, "manifest.toml" });
+    defer allocator.free(manifest_path);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    defer allocator.free(content);
+    var stored = try moonstone.domain.manifest.StoreManifest.parse(allocator, content);
+    defer stored.deinit(allocator);
+    return .{
+        .runtime_version = try allocator.dupe(u8, stored.compat.runtime_version),
+        .lua_abi = try allocator.dupe(u8, stored.compat.lua_abi),
+        .native = stored.provides.lua_cmodule.len > 0,
+        .rocks = std.mem.eql(u8, stored.origin.resolver, "rocks"),
+    };
+}
+
+/// Where a solution package is materialized: once projected, the projection's
+/// record; before that, a download job's result during a fresh resolution;
+/// else the candidate's own local path.
+const MaterializedLookup = struct {
+    solution: *const ResolvedSolution,
+    job_map: ?*const std.StringHashMap(usize) = null,
+    download_jobs: []const DownloadJob = &.{},
+    projected: []const moonstone.project.linker.ProjectedArtifact = &.{},
+
+    const Location = struct { path: []const u8, artifact_hash: []const u8 };
+
+    fn find(self: MaterializedLookup, name: []const u8) ?Location {
+        for (self.projected) |artifact| {
+            if (artifact.scoped or !packageNamesMatch(artifact.name, name)) continue;
+            if (artifact.path) |path| return .{ .path = path, .artifact_hash = artifact.artifact_hash };
+        }
+        for (self.solution.keys(), self.solution.values()) |key, *pkg| {
+            if (!packageNamesMatch(key, name) and !packageNamesMatch(pkg.name, name)) continue;
+            if (self.job_map) |job_map| {
+                if (job_map.get(key)) |job_index| {
+                    if (self.download_jobs[job_index].result) |result| return .{ .path = result.path, .artifact_hash = result.artifact_hash };
+                }
+            }
+            const path = pkg.local_path orelse return null;
+            return .{ .path = path, .artifact_hash = pkg.artifact_hash };
+        }
+        return null;
+    }
+};
+
+fn computeForeignScopePlan(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    idx: moonstone.store.driver.StoreDriver,
+    mt: *const moonstone.domain.manifest.MoonstoneToml,
+    solution: *const ResolvedSolution,
+    dep_graph: anytype,
+    materialized: MaterializedLookup,
+    active_lua_abi: []const u8,
+) !ForeignScopePlan {
+    var plan = ForeignScopePlan{};
+    errdefer plan.deinit(allocator);
+
+    for (solution.values()) |*pkg| {
+        if (pkg.kind == .runtime) continue;
+        if (std.mem.eql(u8, pkg.artifact_hash, "link") or std.mem.eql(u8, pkg.artifact_hash, "path")) continue;
+        var stored: ?StoredCompat = null;
+        defer if (stored) |value| value.deinit(allocator);
+        if (materialized.find(pkg.name)) |location| stored = try storedCompatAt(allocator, io, location.path);
+        const abi = pkg.lua_abi orelse if (stored) |value| value.lua_abi else "";
+        if (abi.len == 0 or moonstone.resolution.options.runtimeAbiMatches(active_lua_abi, abi)) continue;
+        const runtime_spec = blk: {
+            if (pkg.runtime) |runtime| if (isResolvableRuntimeSpec(runtime)) break :blk try allocator.dupe(u8, runtime);
+            if (stored) |value| if (isResolvableRuntimeSpec(value.runtime_version)) break :blk try allocator.dupe(u8, value.runtime_version);
+            if (pkg.artifact_hash.len > 0) if (try runtimeSpecFromStoredArtifact(allocator, io, idx, pkg.artifact_hash)) |spec| break :blk spec;
+            break :blk null;
+        } orelse continue;
+        errdefer allocator.free(runtime_spec);
+        var abi_buf: [8]u8 = undefined;
+        const normalized = moonstone.resolution.options.normalizeRuntimeAbi(abi, &abi_buf);
+        const owner_name = try allocator.dupe(u8, pkg.name);
+        errdefer allocator.free(owner_name);
+        const owner_abi = try allocator.dupe(u8, normalized);
+        errdefer allocator.free(owner_abi);
+        try plan.owners.append(allocator, .{ .name = owner_name, .abi = owner_abi, .runtime_spec = runtime_spec });
+    }
+    if (plan.owners.items.len == 0) return plan;
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Graph = struct {
+        fn children(graph: @TypeOf(dep_graph), name: []const u8) []const @TypeOf(dep_graph.values()[0].items[0]) {
+            if (graph.get(name)) |edges| return edges.items;
+            for (graph.keys(), graph.values()) |key, edges| {
+                if (std.ascii.eqlIgnoreCase(key, name)) return edges.items;
+            }
+            return &.{};
+        }
+    };
+
+    // Everything the project's own dependencies reach, without entering a
+    // foreign scope.
+    {
+        var queue = std.ArrayList([]const u8).empty;
+        for (mt.dependencies.items) |dep| {
+            const raw_spec = try dep.toSpecString(arena);
+            const spec = try moonstone.domain.package_spec.parsePackageSpec(arena, raw_spec);
+            const resolver = resolverForPackageSpec(mt, spec) catch continue;
+            const root_name = if (resolver == .rocks) spec.name else dep.name;
+            if (plan.ownerIndex(root_name) != null) continue;
+            try queue.append(arena, root_name);
+        }
+        var cursor: usize = 0;
+        while (cursor < queue.items.len) : (cursor += 1) {
+            const name = queue.items[cursor];
+            const key = try lowerDup(allocator, name);
+            const entry = plan.project_needed.getOrPut(allocator, key) catch |err| {
+                allocator.free(key);
+                return err;
+            };
+            if (entry.found_existing) {
+                allocator.free(key);
+                continue;
+            }
+            if (solutionPackage(solution, name)) |pkg| if (pkg.kind == .runtime) continue;
+            for (Graph.children(dep_graph, name)) |edge| {
+                if (plan.ownerIndex(edge.name) != null) continue;
+                try queue.append(arena, edge.name);
+            }
+        }
+    }
+
+    // Each foreign owner's closure, up to the next owner.
+    for (plan.owners.items, 0..) |owner, owner_index| {
+        var visited = std.StringArrayHashMapUnmanaged(void).empty;
+        var queue = std.ArrayList([]const u8).empty;
+        for (Graph.children(dep_graph, owner.name)) |edge| try queue.append(arena, edge.name);
+        var cursor: usize = 0;
+        while (cursor < queue.items.len) : (cursor += 1) {
+            const name = queue.items[cursor];
+            if (plan.ownerIndex(name) != null) continue;
+            const key = try lowerDup(arena, name);
+            if ((try visited.getOrPut(arena, key)).found_existing) continue;
+            const pkg = solutionPackage(solution, name) orelse continue;
+            if (pkg.kind == .runtime) continue;
+            const need = try plan.needs.getOrPut(allocator, key);
+            if (!need.found_existing) {
+                need.key_ptr.* = try allocator.dupe(u8, key);
+                need.value_ptr.* = .empty;
+            }
+            try need.value_ptr.append(allocator, owner_index);
+            for (Graph.children(dep_graph, name)) |edge| try queue.append(arena, edge.name);
+        }
+    }
+    return plan;
+}
+
+/// The interpreter a foreign scope builds its native dependencies against.
+const ScopeRuntime = struct {
+    name: []const u8,
+    abi: []const u8,
+    lua_api: ?[]const u8,
+    path: []const u8,
+    artifact_hash: []const u8,
+    lua_exe: ?[]const u8,
+
+    fn deinit(self: ScopeRuntime, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.abi);
+        if (self.lua_api) |api| allocator.free(api);
+        allocator.free(self.path);
+        allocator.free(self.artifact_hash);
+        if (self.lua_exe) |exe| allocator.free(exe);
+    }
+
+    fn options(self: *const ScopeRuntime, base: moonstone.resolution.options.ResolveOptions) moonstone.resolution.options.ResolveOptions {
+        var result = base;
+        result.runtime = self.abi;
+        result.runtime_c_api = moonstone.runtime.c_api.fromRuntime(self.name, self.lua_api, self.abi);
+        result.runtime_artifact_hash = self.artifact_hash;
+        result.runtime_path = self.path;
+        if (self.lua_exe) |exe| result.lua_exe = exe;
+        return result;
+    }
+};
+
+/// Find the materialized interpreter `runtime_spec` names in the solution
+/// (the solver resolves a tool's declared runtime with its closure).
+fn scopeRuntimeFor(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
+    solution: *const ResolvedSolution,
+    materialized: MaterializedLookup,
+    runtime_spec: []const u8,
+    abi: []const u8,
+) !?ScopeRuntime {
+    var spec = try moonstone.domain.package_spec.parsePackageSpec(allocator, runtime_spec);
+    defer spec.deinit(allocator);
+    const wanted = bareRuntimeName(moonstone.domain.package_spec.canonicalOfficialRuntime(spec.name));
+
+    var selected: ?*const moonstone.resolution.candidate.ResolvedArtifact = null;
+    for (solution.values()) |*candidate| {
+        if (candidate.kind != .runtime) continue;
+        if (!std.ascii.eqlIgnoreCase(bareRuntimeName(candidate.name), wanted)) continue;
+        if (selected == null) selected = candidate;
+        if (spec.constraint) |constraint| {
+            if (std.mem.startsWith(u8, candidate.version, constraint) or moonstone.domain.semver.matches(candidate.version, constraint)) {
+                selected = candidate;
+                break;
+            }
+        }
+    }
+    const runtime = selected orelse return null;
+    const location = materialized.find(runtime.name) orelse return null;
+
+    var abi_buf: [8]u8 = undefined;
+    const normalized = moonstone.resolution.options.normalizeRuntimeAbi(abi, &abi_buf);
+    const lua_exe: ?[]const u8 = moonstone.resolution.sources.luarocks.find_runtime_lua_executable(allocator, io, location.path, env) catch null;
+    errdefer if (lua_exe) |exe| allocator.free(exe);
+    const name_copy = try allocator.dupe(u8, runtime.name);
+    errdefer allocator.free(name_copy);
+    const abi_copy = try allocator.dupe(u8, normalized);
+    errdefer allocator.free(abi_copy);
+    const api_copy = if (runtime.lua_api) |api| try allocator.dupe(u8, api) else null;
+    errdefer if (api_copy) |api| allocator.free(api);
+    const path_copy = try allocator.dupe(u8, location.path);
+    errdefer allocator.free(path_copy);
+    return .{
+        .name = name_copy,
+        .abi = abi_copy,
+        .lua_api = api_copy,
+        .path = path_copy,
+        .artifact_hash = try allocator.dupe(u8, location.artifact_hash),
+        .lua_exe = lua_exe,
+    };
+}
+
+/// Realize LuaRocks package `pkg` (at its solved version) on a foreign
+/// scope's interpreter.
+fn realizeRockForScope(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
+    pkg: *const moonstone.resolution.candidate.ResolvedArtifact,
+    scope_runtime: *const ScopeRuntime,
+    base_options: moonstone.resolution.options.ResolveOptions,
+) !moonstone.resolution.candidate.ResolvedArtifact {
+    const lookup_name = try lowerDup(allocator, pkg.name);
+    defer allocator.free(lookup_name);
+    const rocks_base: ?[]const u8 = switch (pkg.origin) {
+        .luarocks => |rocks| rocks.url,
+        else => null,
+    };
+    var candidate = try moonstone.resolution.sources.luarocks.resolve(
+        allocator,
+        io,
+        lookup_name,
+        pkg.version,
+        scope_runtime.options(base_options),
+        env,
+        rocks_base,
+        pkg.registry_name orelse "rocks",
+    );
+    candidate.location = .local_store;
+    return candidate;
+}
+
+/// A realization made for one or more foreign scopes.
+const ScopedRealization = struct {
+    name: []const u8,
+    artifact_hash: []const u8,
+    abi: []const u8,
+    owners: std.ArrayList([]const u8) = .empty,
+    /// The package's only realization; it lives in the solution. Otherwise
+    /// `candidate` holds this second realization.
+    primary: bool,
+    candidate: ?moonstone.resolution.candidate.ResolvedArtifact = null,
+    /// Realized during this sync and not yet recorded in the lock.
+    new_in_lock: bool = false,
+
+    fn deinit(self: *ScopedRealization, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.artifact_hash);
+        allocator.free(self.abi);
+        for (self.owners.items) |owner| allocator.free(owner);
+        self.owners.deinit(allocator);
+        if (self.candidate) |candidate| candidate.deinit(allocator);
+    }
+
+    fn addOwner(self: *ScopedRealization, allocator: std.mem.Allocator, owner: []const u8) !void {
+        for (self.owners.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, owner)) return;
+        }
+        try self.owners.append(allocator, try allocator.dupe(u8, owner));
+    }
+
+    /// Sorted, owned copy for the lock.
+    fn lockScopes(self: *const ScopedRealization, allocator: std.mem.Allocator) ![]const []const u8 {
+        const scopes = try allocator.alloc([]const u8, self.owners.items.len);
+        var filled: usize = 0;
+        errdefer {
+            for (scopes[0..filled]) |scope| allocator.free(scope);
+            allocator.free(scopes);
+        }
+        for (self.owners.items) |owner| {
+            scopes[filled] = try allocator.dupe(u8, owner);
+            filled += 1;
+        }
+        std.mem.sort([]const u8, scopes, {}, struct {
+            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                return std.mem.lessThan(u8, lhs, rhs);
+            }
+        }.lessThan);
+        return scopes;
+    }
+};
+
+const ScopedRealizations = struct {
+    items: std.ArrayList(ScopedRealization) = .empty,
+
+    fn deinit(self: *ScopedRealizations, allocator: std.mem.Allocator) void {
+        for (self.items.items) |*item| item.deinit(allocator);
+        self.items.deinit(allocator);
+    }
+
+    fn add(
+        self: *ScopedRealizations,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        artifact_hash: []const u8,
+        abi: []const u8,
+        primary: bool,
+    ) !*ScopedRealization {
+        var abi_buf: [8]u8 = undefined;
+        const normalized = moonstone.resolution.options.normalizeRuntimeAbi(abi, &abi_buf);
+        var item = ScopedRealization{
+            .name = try allocator.dupe(u8, name),
+            .artifact_hash = undefined,
+            .abi = undefined,
+            .primary = primary,
+        };
+        errdefer allocator.free(item.name);
+        item.artifact_hash = try allocator.dupe(u8, artifact_hash);
+        errdefer allocator.free(item.artifact_hash);
+        item.abi = try allocator.dupe(u8, normalized);
+        errdefer allocator.free(item.abi);
+        try self.items.append(allocator, item);
+        return &self.items.items[self.items.items.len - 1];
+    }
+
+    fn findCompatible(self: *ScopedRealizations, name: []const u8, abi: []const u8) ?*ScopedRealization {
+        for (self.items.items) |*item| {
+            if (!std.ascii.eqlIgnoreCase(item.name, name)) continue;
+            if (moonstone.resolution.options.runtimeAbiMatches(abi, item.abi)) return item;
+        }
+        return null;
+    }
+
+    fn primaryFor(self: *const ScopedRealizations, name: []const u8, artifact_hash: []const u8) ?*const ScopedRealization {
+        for (self.items.items) |*item| {
+            if (!item.primary) continue;
+            if (std.ascii.eqlIgnoreCase(item.name, name) and std.mem.eql(u8, item.artifact_hash, artifact_hash)) return item;
+        }
+        return null;
+    }
+};
+
+/// The lock record of a realization built for a foreign scope, with the same
+/// provenance the solution's own records carry.
+fn scopedLockEntry(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pkg: *const moonstone.resolution.candidate.ResolvedArtifact,
+    artifact_path: []const u8,
+    artifact_hash: []const u8,
+    realization: *const ScopedRealization,
+    active_lua_abi: []const u8,
+    lock_target: []const u8,
+    existing_lock: *const moonstone.domain.lockfile.LockFile,
+) !moonstone.domain.lockfile.LockEntry {
+    var provenance = try @import("lock_provenance.zig").read(allocator, io, artifact_path);
+    defer provenance.deinit(allocator);
+    const roles = try allocator.alloc([]const u8, 1);
+    roles[0] = try allocator.dupe(u8, "tool");
+    const source_kind = provenance.source_kind;
+    const replay_mode: moonstone.domain.replay_contract.ReplayMode = if (std.mem.eql(u8, source_kind, "zig_cc") or std.mem.eql(u8, source_kind, "cmake") or std.mem.eql(u8, source_kind, "native_cmodule"))
+        .declared_host
+    else if (moonstone.resolution.locked_realizer.assessMaterializerCapability(source_kind) == .source_replay_supported)
+        .portable_source
+    else
+        .artifact_only;
+    return .{
+        .name = try allocator.dupe(u8, pkg.name),
+        .version = try allocator.dupe(u8, pkg.version),
+        .kind = pkg.kind,
+        .source_hash = if (provenance.source_hash.len > 0) try allocator.dupe(u8, provenance.source_hash) else if (pkg.source_hash.len > 0) try allocator.dupe(u8, pkg.source_hash) else &.{},
+        .recipe_hash = if (provenance.recipe_hash.len > 0) try allocator.dupe(u8, provenance.recipe_hash) else try allocator.dupe(u8, pkg.recipe_hash),
+        .artifact_hash = try allocator.dupe(u8, artifact_hash),
+        // `runtime` is the profile's, as for every realization of the profile;
+        // `lua_abi` is the one the realization was built for.
+        .runtime = try allocator.dupe(u8, active_lua_abi),
+        .lua_abi = try allocator.dupe(u8, realization.abi),
+        .target = try allocator.dupe(u8, lock_target),
+        .constellation = try allocator.dupe(u8, "default"),
+        .resolver = try allocator.dupe(u8, switch (pkg.origin) {
+            .luarocks => "rocks",
+            .moonstone_registry => "moonstone",
+            else => if (provenance.rockspec.len > 0 or provenance.rockspec_hash.len > 0) "rocks" else "store",
+        }),
+        .registry = try lockRegistryForPackage(allocator, pkg, existing_lock),
+        .source = if (provenance.source.len > 0) try allocator.dupe(u8, provenance.source) else switch (pkg.origin) {
+            .luarocks => |r| try allocator.dupe(u8, r.url),
+            else => &.{},
+        },
+        .source_kind = if (source_kind.len > 0) try allocator.dupe(u8, source_kind) else &.{},
+        .source_payload = if (provenance.source_payload.len > 0) try allocator.dupe(u8, provenance.source_payload) else &.{},
+        .source_url = if (provenance.source_url.len > 0) try allocator.dupe(u8, provenance.source_url) else &.{},
+        .rockspec = if (provenance.rockspec.len > 0) try allocator.dupe(u8, provenance.rockspec) else if (pkg.rockspec.len > 0) try allocator.dupe(u8, pkg.rockspec) else &.{},
+        .rockspec_hash = if (provenance.rockspec_hash.len > 0) try allocator.dupe(u8, provenance.rockspec_hash) else if (pkg.rockspec_hash.len > 0) try allocator.dupe(u8, pkg.rockspec_hash) else &.{},
+        .rockspec_payload = if (provenance.rockspec_payload.len > 0) try allocator.dupe(u8, provenance.rockspec_payload) else &.{},
+        .replay_mode = replay_mode,
+        .roles = roles,
+        .scopes = try realization.lockScopes(allocator),
+    };
 }
 
 fn ensureIsolatedRuntimes(

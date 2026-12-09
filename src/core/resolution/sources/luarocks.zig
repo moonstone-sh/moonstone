@@ -1534,6 +1534,12 @@ pub const PreparedRock = struct {
         return self.recipe_hash;
     }
 
+    /// Whether the rock's realization depends on the Lua ABI it is built
+    /// for (C modules or a build command), as opposed to copying Lua sources.
+    pub fn buildsNativeCode(self: *const PreparedRock) bool {
+        return self.class != .pure_lua;
+    }
+
     pub fn isCoalescible(self: *const PreparedRock) bool {
         return self.recipe_hash != null;
     }
