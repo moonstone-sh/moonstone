@@ -93,9 +93,17 @@ if ! (cd "$WORKDIR/app" && "$MOON_BIN" sync >"$WORKDIR/sync-tool-output" 2>&1); 
   exit 1
 fi
 
-# 5. Verify that tool lua modules are linked to share/lua for LSP completions
-if ! [ -L "$WORKDIR/app/.moonstone/env/share/lua/5.4/hyg_tool_mismatch.lua" ]; then
-  echo "expected hyg_tool_mismatch.lua to be linked in share/lua/5.4/" &>2
-  ls -la "$WORKDIR/app/.moonstone/env/share/lua/5.4/" &>2
+# 5. A tool is accepted despite the ABI mismatch because it stays in its own
+# scope. Its Lua 5.1 modules must not be projected into the app's Lua 5.4 tree
+# (that mixing is what makes --dev fail above); they are linked to
+# share/lua-tools, which only the language server reads, for completions.
+if [ -e "$WORKDIR/app/.moonstone/env/share/lua/5.4/hyg_tool_mismatch.lua" ]; then
+  echo "expected the 5.1 tool's hyg_tool_mismatch.lua to stay out of share/lua/5.4/" >&2
+  ls -la "$WORKDIR/app/.moonstone/env/share/lua/5.4/" >&2
+  exit 1
+fi
+if ! [ -L "$WORKDIR/app/.moonstone/env/share/lua-tools/5.4/hyg_tool_mismatch.lua" ]; then
+  echo "expected hyg_tool_mismatch.lua in share/lua-tools/5.4/ for LSP completions" >&2
+  ls -laR "$WORKDIR/app/.moonstone/env/share/" >&2
   exit 1
 fi

@@ -9,21 +9,44 @@ fn pathSeparator() u8 {
     return if (builtin.os.tag == .windows) ';' else ':';
 }
 
+fn isBareBinName(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.indexOfAny(u8, name, "/\\:*?\"<>|") == null;
+}
+
+test "isBareBinName accepts tool names and rejects paths" {
+    try std.testing.expect(isBareBinName("luacheck"));
+    try std.testing.expect(isBareBinName("ballad.exe"));
+    try std.testing.expect(!isBareBinName(""));
+    try std.testing.expect(!isBareBinName(".."));
+    try std.testing.expect(!isBareBinName("./greeter"));
+    try std.testing.expect(!isBareBinName("C:/hostedtoolcache/python.exe"));
+    try std.testing.expect(!isBareBinName("bin\\tool"));
+}
+
 /// Applies a linker-written scope's `env.toml` (`path_prepend`/`lua_path`/
 /// `lua_cpath`) to `run_env`, if that scope exists for `bin_name` under
 /// `scope_root_rel` (a project-relative path, e.g. ".moonstone/env/bin-runtime"
 /// or ".moonstone/env/bin-deps"). A no-op when the scope file doesn't exist --
 /// most binaries have neither, some have one, and a same-runtime tool with its
 /// own transitive `role=runtime` closure can have both bin-runtime (absent)
-/// and bin-deps (present) at once.
-fn applyBinScopeEnv(
+/// and bin-deps (present) at once. `project_root` is the directory holding
+/// `.moonstone` ("." for the current directory). `moon run` applies the same
+/// scopes to a plain script's command.
+pub fn applyBinScopeEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
     run_env: *moonstone.project.run_env.RunEnv,
+    project_root: []const u8,
     scope_root_name: []const u8,
     bin_name: []const u8,
 ) !void {
-    const scope_env_path = try std.fs.path.join(allocator, &.{ ".moonstone", "env", scope_root_name, bin_name, "env.toml" });
+    // Scopes are keyed by bare binary names. A path (`./x`, `C:/py.exe`) or
+    // an empty word has no scope, and joining it would build a path Windows
+    // rejects outright (OBJECT_NAME_INVALID panics in std.Io).
+    if (!isBareBinName(bin_name)) return;
+
+    const scope_env_path = try std.fs.path.join(allocator, &.{ project_root, ".moonstone", "env", scope_root_name, bin_name, "env.toml" });
     defer allocator.free(scope_env_path);
 
     std.Io.Dir.cwd().access(io, scope_env_path, .{}) catch return;
@@ -306,8 +329,9 @@ pub const ExecCommand = struct {
         // closure, which the project's own `share/lua/` never includes since
         // it's only ever built from the PROJECT's own declared dependencies.
         // A binary can have either, both, or neither.
-        try applyBinScopeEnv(allocator, io, &run_env, "bin-runtime", self.positionals[0]);
-        try applyBinScopeEnv(allocator, io, &run_env, "bin-deps", self.positionals[0]);
+        const scope_project_root = ctx.working_directory orelse ".";
+        try applyBinScopeEnv(allocator, io, &run_env, scope_project_root, "bin-runtime", self.positionals[0]);
+        try applyBinScopeEnv(allocator, io, &run_env, scope_project_root, "bin-deps", self.positionals[0]);
 
         // Filter out shims directory from PATH to avoid looping back to them if absolute resolution fails
         const paths = try moonstone.platform.fs.resolve_moonstone(allocator, env, io);

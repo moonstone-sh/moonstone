@@ -1,7 +1,8 @@
 {
   "workspace": {
     "library": [
-      ".moonstone/env/share/lua/5.1"
+      ".moonstone/env/share/lua/5.1",
+      ".moonstone/env/share/lua-tools/5.1"
     ],
     "checkThirdParty": false,
     "useGitIgnore": false,
