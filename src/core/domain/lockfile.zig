@@ -37,6 +37,14 @@ pub const LockEntry = struct {
     /// Build-only package names required while replaying this realization from
     /// source. These are not linked into the project runtime environment.
     build_dependencies: []const []const u8 = &.{},
+    /// Tool scopes this realization was realized for, by the tool's package
+    /// name. Set only on a realization built for a tool's own interpreter when
+    /// that interpreter has another Lua ABI than the profile's (`lua_abi` is
+    /// then the tool's ABI). Such a realization is linked into those tools'
+    /// scopes only, never into the project environment, and may share its
+    /// package name with the profile's own realization of the same package.
+    /// Empty (and absent from the file and the realization hash) otherwise.
+    scopes: []const []const u8 = &.{},
     replay_mode: replay_mod.ReplayMode = .artifact_only,
     replay_contract: ?replay_mod.ReplayContract = null,
 
@@ -67,6 +75,8 @@ pub const LockEntry = struct {
         if (self.roles.len > 0) allocator.free(self.roles);
         for (self.build_dependencies) |dependency| allocator.free(dependency);
         if (self.build_dependencies.len > 0) allocator.free(self.build_dependencies);
+        for (self.scopes) |scope| allocator.free(scope);
+        if (self.scopes.len > 0) allocator.free(self.scopes);
         if (self.replay_contract) |rc| {
             var mut_rc = rc;
             mut_rc.deinit(allocator);
@@ -286,6 +296,14 @@ pub const LockFile = struct {
                 }
                 try writer.print("]\n", .{});
             }
+            if (entry.scopes.len > 0) {
+                try writer.print("scopes = [", .{});
+                for (entry.scopes, 0..) |scope, j| {
+                    if (j > 0) try writer.print(", ", .{});
+                    try writeTomlString(writer, scope);
+                }
+                try writer.print("]\n", .{});
+            }
         }
         for (self.profiles.items) |profile| {
             try writer.writeAll("\n[[profile]]\n");
@@ -433,6 +451,18 @@ pub const LockFile = struct {
                         }
                         break :blk &.{};
                     },
+                    .scopes = blk: {
+                        if (t.get("scopes")) |scopes| {
+                            if (scopes != .array) return error.InvalidLockFile;
+                            var list = std.ArrayList([]const u8).empty;
+                            for (scopes.array.items) |item| {
+                                if (item != .string) return error.InvalidLockFile;
+                                try list.append(allocator, try allocator.dupe(u8, item.string));
+                            }
+                            break :blk try list.toOwnedSlice(allocator);
+                        }
+                        break :blk &.{};
+                    },
                 });
 
                 var entry = &lf.packages.items[lf.packages.items.len - 1];
@@ -497,18 +527,27 @@ pub const LockFile = struct {
         return lf;
     }
 
+    /// The realization of `name` the project itself uses. A tool-scoped
+    /// realization (see `LockEntry.scopes`) is returned only when it is the
+    /// package's sole realization.
     pub fn find(self: *const LockFile, name: []const u8) ?*const LockEntry {
+        var scoped: ?*const LockEntry = null;
         for (self.packages.items) |*entry| {
-            if (std.mem.eql(u8, entry.name, name)) return entry;
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            if (entry.scopes.len == 0) return entry;
+            if (scoped == null) scoped = entry;
         }
-        return null;
+        return scoped;
     }
 
     pub fn findIgnoreCase(self: *const LockFile, name: []const u8) ?*const LockEntry {
+        var scoped: ?*const LockEntry = null;
         for (self.packages.items) |*entry| {
-            if (std.ascii.eqlIgnoreCase(entry.name, name)) return entry;
+            if (!std.ascii.eqlIgnoreCase(entry.name, name)) continue;
+            if (entry.scopes.len == 0) return entry;
+            if (scoped == null) scoped = entry;
         }
-        return null;
+        return scoped;
     }
 
     pub fn remove(self: *LockFile, name: []const u8) void {
@@ -557,6 +596,18 @@ pub fn computeRealizationHash(allocator: std.mem.Allocator, entry: LockEntry) ![
         }
     }.lessThan);
     for (build_dependencies) |dependency| try writer.print("build_dependency={s}\n", .{dependency});
+
+    // Absent for every realization that is not tool-scoped, so the identity
+    // of existing realizations (and existing lockfiles) is unchanged.
+    const scopes = try allocator.alloc([]const u8, entry.scopes.len);
+    defer allocator.free(scopes);
+    @memcpy(scopes, entry.scopes);
+    std.mem.sort([]const u8, scopes, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+    for (scopes) |scope| try writer.print("scope={s}\n", .{scope});
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(preimage.written(), &digest, .{});
@@ -771,4 +822,91 @@ test "lockfile Windows link sources round trip escaped paths" {
     var reparsed = try LockFile.parse(std.testing.allocator, output.writer.buffered());
     defer reparsed.deinit();
     try std.testing.expectEqualStrings(lock.packages.items[0].source, reparsed.packages.items[0].source);
+}
+
+test "tool-scoped realizations round trip and keep unscoped identities unchanged" {
+    const allocator = std.testing.allocator;
+    const base = LockEntry{
+        .name = "luafilesystem",
+        .version = "1.9.0-1",
+        .kind = .lib,
+        .recipe_hash = "b3:recipe",
+        .artifact_hash = "b3:artifact51",
+        .runtime = "5.1",
+        .lua_abi = "5.1",
+        .target = "x86_64-linux-gnu",
+        .resolver = "rocks",
+    };
+    // An empty scope list adds nothing to the identity preimage.
+    const unscoped_hash = try computeRealizationHash(allocator, base);
+    defer allocator.free(unscoped_hash);
+    try std.testing.expectEqualStrings("b3:", unscoped_hash[0..3]);
+
+    var scoped = base;
+    scoped.artifact_hash = "b3:artifact54";
+    scoped.lua_abi = "5.4";
+    const scopes = [_][]const u8{"moonstone/ballad"};
+    scoped.scopes = &scopes;
+    var scoped_unmarked = scoped;
+    scoped_unmarked.scopes = &.{};
+    const scoped_hash = try computeRealizationHash(allocator, scoped);
+    defer allocator.free(scoped_hash);
+    const unmarked_hash = try computeRealizationHash(allocator, scoped_unmarked);
+    defer allocator.free(unmarked_hash);
+    try std.testing.expect(!std.mem.eql(u8, scoped_hash, unmarked_hash));
+
+    var lf = LockFile.init(allocator);
+    defer lf.deinit();
+    lf.version = 3;
+    const scoped_copy = [_][]const u8{try allocator.dupe(u8, "moonstone/ballad")};
+    try lf.packages.append(allocator, .{
+        .realization_hash = try allocator.dupe(u8, scoped_hash),
+        .name = try allocator.dupe(u8, scoped.name),
+        .version = try allocator.dupe(u8, scoped.version),
+        .kind = .lib,
+        .recipe_hash = try allocator.dupe(u8, scoped.recipe_hash),
+        .artifact_hash = try allocator.dupe(u8, scoped.artifact_hash),
+        .runtime = try allocator.dupe(u8, scoped.runtime),
+        .lua_abi = try allocator.dupe(u8, scoped.lua_abi),
+        .target = try allocator.dupe(u8, scoped.target),
+        .resolver = try allocator.dupe(u8, scoped.resolver),
+        .scopes = try allocator.dupe([]const u8, &scoped_copy),
+    });
+    try lf.packages.append(allocator, .{
+        .realization_hash = try allocator.dupe(u8, unscoped_hash),
+        .name = try allocator.dupe(u8, base.name),
+        .version = try allocator.dupe(u8, base.version),
+        .kind = .lib,
+        .recipe_hash = try allocator.dupe(u8, base.recipe_hash),
+        .artifact_hash = try allocator.dupe(u8, base.artifact_hash),
+        .runtime = try allocator.dupe(u8, base.runtime),
+        .lua_abi = try allocator.dupe(u8, base.lua_abi),
+        .target = try allocator.dupe(u8, base.target),
+        .resolver = try allocator.dupe(u8, base.resolver),
+    });
+    try lf.profiles.append(allocator, .{
+        .id = try allocator.dupe(u8, "x86_64-linux-gnu+moonstone/luajit+5.1"),
+        .target = try allocator.dupe(u8, "x86_64-linux-gnu"),
+        .runtime = try allocator.dupe(u8, "moonstone/luajit"),
+        .lua_abi = try allocator.dupe(u8, "5.1"),
+        .packages = try allocator.dupe(res_profile.ProfilePackageRef, &.{
+            .{ .package_name = try allocator.dupe(u8, "luafilesystem"), .package_version = try allocator.dupe(u8, "1.9.0-1"), .realization_hash = try allocator.dupe(u8, scoped_hash) },
+            .{ .package_name = try allocator.dupe(u8, "luafilesystem"), .package_version = try allocator.dupe(u8, "1.9.0-1"), .realization_hash = try allocator.dupe(u8, unscoped_hash) },
+        }),
+    });
+
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    try lf.serialize(allocator, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "scopes = [\"moonstone/ballad\"]\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "scopes ="));
+
+    var reparsed = try LockFile.parse(allocator, out.written());
+    defer reparsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), reparsed.packages.items[0].scopes.len);
+    try std.testing.expectEqualStrings("moonstone/ballad", reparsed.packages.items[0].scopes[0]);
+    try std.testing.expectEqualStrings(scoped_hash, reparsed.packages.items[0].realization_hash);
+    // The project's own realization wins a by-name lookup.
+    try std.testing.expectEqualStrings("5.1", reparsed.find("luafilesystem").?.lua_abi);
+    try std.testing.expectEqualStrings("5.1", reparsed.findIgnoreCase("LuaFileSystem").?.lua_abi);
 }

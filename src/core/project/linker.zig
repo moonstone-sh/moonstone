@@ -40,7 +40,29 @@ pub const ProjectedArtifact = struct {
     lua_api: ?[]const u8,
     target: ?[]const u8,
     path: ?[]const u8,
+    /// Realized for a tool scope on another Lua ABI than the project's (the
+    /// lock's `scopes`). Visible to the closures of the scopes that need it;
+    /// projected into the environment like any tool dependency only when it
+    /// is the sole realization of its package.
+    scoped: bool = false,
 };
+
+/// Whether an artifact takes part in the environment's own projection
+/// (bin/, share/lua*, lib/, libexec/, package roots, dependencies.toml). A
+/// tool-scoped realization does not when the project has another realization
+/// of the same package: that one is the project's, and this one exists only
+/// for a scope's closure.
+fn projectsIntoEnvironment(projected_artifacts: []const ProjectedArtifact, index: usize) bool {
+    const artifact = projected_artifacts[index];
+    if (!artifact.scoped) return true;
+    for (projected_artifacts, 0..) |other, other_index| {
+        if (other_index == index) continue;
+        if (!std.ascii.eqlIgnoreCase(other.name, artifact.name)) continue;
+        if (std.mem.eql(u8, other.artifact_hash, artifact.artifact_hash)) continue;
+        if (!other.scoped or other_index < index) return false;
+    }
+    return true;
+}
 
 fn runtimeInfoFromLiveLinks(
     allocator: std.mem.Allocator,
@@ -417,15 +439,48 @@ fn findProjectedArtifact(
     return null;
 }
 
+/// The realization of `dependency` a scope whose owner runs on `owner_abi`
+/// links. A package may be realized more than once when a tool runs on
+/// another Lua ABI than the project (see `ProjectedArtifact.scoped`): prefer
+/// the realization built for the owner's ABI, then the project's own.
 fn findResolvedDependency(
     projected_artifacts: []const ProjectedArtifact,
     dependency: manifest.StoreDependency,
+    owner_abi: ?[]const u8,
 ) ?*const ProjectedArtifact {
+    var first: ?*const ProjectedArtifact = null;
+    var unscoped: ?*const ProjectedArtifact = null;
     for (projected_artifacts) |*artifact| {
         if (!std.ascii.eqlIgnoreCase(artifact.name, dependency.name)) continue;
-        return artifact;
+        if (first == null) first = artifact;
+        if (!artifact.scoped and unscoped == null) unscoped = artifact;
+        if (!artifact.scoped) {
+            if (luaAbisCompatible(owner_abi, artifact.lua_abi)) return artifact;
+        } else if (owner_abi != null and artifact.lua_abi != null and luaAbisCompatible(owner_abi, artifact.lua_abi)) {
+            return artifact;
+        }
     }
-    return null;
+    return unscoped orelse first;
+}
+
+test "scope closures pick the realization built for the owner's ABI" {
+    const project_lfs = ProjectedArtifact{ .name = "luafilesystem", .version = "1.9.0-1", .constraint = "", .resolver = null, .role = .tool, .artifact_hash = "b3:lfs51", .lua_abi = "5.1", .lua_api = null, .target = null, .path = null };
+    var tool_lfs = project_lfs;
+    tool_lfs.artifact_hash = "b3:lfs54";
+    tool_lfs.lua_abi = "5.4";
+    tool_lfs.scoped = true;
+    const artifacts = [_]ProjectedArtifact{ project_lfs, tool_lfs };
+    const dependency = manifest.StoreDependency{ .name = "luafilesystem", .constraint = "" };
+    try std.testing.expectEqualStrings("b3:lfs54", findResolvedDependency(&artifacts, dependency, "5.4").?.artifact_hash);
+    try std.testing.expectEqualStrings("b3:lfs54", findResolvedDependency(&artifacts, dependency, "lua54").?.artifact_hash);
+    try std.testing.expectEqualStrings("b3:lfs51", findResolvedDependency(&artifacts, dependency, "5.1").?.artifact_hash);
+    try std.testing.expectEqualStrings("b3:lfs51", findResolvedDependency(&artifacts, dependency, null).?.artifact_hash);
+    // Only the project's realization is projected into the environment.
+    try std.testing.expect(projectsIntoEnvironment(&artifacts, 0));
+    try std.testing.expect(!projectsIntoEnvironment(&artifacts, 1));
+    // A package realized only for a tool scope is projected like a tool dependency.
+    const only_tool = [_]ProjectedArtifact{tool_lfs};
+    try std.testing.expect(projectsIntoEnvironment(&only_tool, 0));
 }
 
 /// A live path/link dependency is projected into the root environment rather
@@ -477,7 +532,7 @@ fn appendScopeClosure(
 
     for (store_manifest.dependencies) |dependency| {
         if (dependency.optional) continue;
-        const resolved_dependency = findResolvedDependency(projected_artifacts, dependency);
+        const resolved_dependency = findResolvedDependency(projected_artifacts, dependency, owner_abi);
         if (resolved_dependency) |resolved| {
             try appendScopeClosure(allocator, io, index, projected_artifacts, live_links, owner_abi, resolved, visited, closure);
         } else if (!hasLiveDependency(live_links, dependency)) {
@@ -1302,7 +1357,7 @@ pub fn link_project_env_at(
     io: std.Io,
     project_root: std.Io.Dir,
     index: driver_mod.StoreDriver,
-    projected_artifacts: []const ProjectedArtifact,
+    all_projected_artifacts: []const ProjectedArtifact,
     live_links: []const LiveLink,
     env_path: []const u8,
     env_map: *std.process.Environ.Map,
@@ -1310,6 +1365,15 @@ pub fn link_project_env_at(
     project: moonstone_modules.Project,
 ) !void {
     _ = env_map;
+    // Scope closures see every realization; the environment's own projection
+    // sees only the artifacts that project into it (see
+    // `projectsIntoEnvironment`).
+    var environment_artifacts = std.ArrayList(ProjectedArtifact).empty;
+    defer environment_artifacts.deinit(allocator);
+    for (all_projected_artifacts, 0..) |artifact, artifact_index| {
+        if (projectsIntoEnvironment(all_projected_artifacts, artifact_index)) try environment_artifacts.append(allocator, artifact);
+    }
+    const projected_artifacts = environment_artifacts.items;
     const MapType = struct { path: []const u8, artifact_hash: []const u8, role: @import("../domain/dependency_role.zig").DependencyRole };
     const UnmanagedMap = std.StringArrayHashMapUnmanaged(MapType);
 
@@ -1897,7 +1961,7 @@ pub fn link_project_env_at(
             break :blk true;
         } else false;
         if (needs_isolated_scope) {
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, target_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, projected_artifacts, live_links, public_launcher);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, target_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, all_projected_artifacts, live_links, public_launcher);
         } else {
             // Runtimes match, so no *isolation* is needed -- but this
             // package's OWN transitive `role=runtime` dependencies still
@@ -1912,7 +1976,7 @@ pub fn link_project_env_at(
             // NO bin-runtime scope (it's flat-PATH-discoverable and not
             // "isolated"), so reusing that directory here would wrongly
             // start reporting it as isolated too.
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, target_path, entry.value_ptr.artifact_hash, true, null, projected_artifacts, live_links, public_launcher);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, target_path, entry.value_ptr.artifact_hash, true, null, all_projected_artifacts, live_links, public_launcher);
         }
     }
 
@@ -1950,9 +2014,9 @@ pub fn link_project_env_at(
             break :blk true;
         } else false;
         if (needs_isolated_scope) {
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, provision_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, projected_artifacts, live_links, tool_launcher);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, provision_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, all_projected_artifacts, live_links, tool_launcher);
         } else {
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, provision_path, entry.value_ptr.artifact_hash, true, null, projected_artifacts, live_links, tool_launcher);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, provision_path, entry.value_ptr.artifact_hash, true, null, all_projected_artifacts, live_links, tool_launcher);
         }
     }
 
@@ -1961,7 +2025,7 @@ pub fn link_project_env_at(
     while (hit.next()) |entry| {
         const bin_name = entry.key_ptr.*;
         const bin_info = entry.value_ptr.*;
-        try writeRuntimeScope(allocator, io, env_dir, index, "bin-helper", bin_name, bin_info.path, bin_info.artifact_hash, true, null, projected_artifacts, live_links, null);
+        try writeRuntimeScope(allocator, io, env_dir, index, "bin-helper", bin_name, bin_info.path, bin_info.artifact_hash, true, null, all_projected_artifacts, live_links, null);
     }
 
     // 4b. Link C modules from store artifacts

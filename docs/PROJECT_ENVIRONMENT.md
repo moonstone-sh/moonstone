@@ -67,6 +67,37 @@ become launchers (its interpreter, its `src/` on `LUA_PATH`), and the shim of a
 project's, never on whatever `lua` the caller has on `PATH`. Windows keeps links
 or copies: start Windows tools through `moon exec` or `moon run`.
 
+### Native dependencies of a tool on another interpreter
+
+A tool locked to an interpreter with a different Lua ABI than the project's
+(Ballad on Lua 5.4 in a LuaJIT project, or a LuaJIT tool in a 5.4 project) gets
+its LuaRocks C modules built for its own interpreter: `moon sync` compiles them
+with that interpreter's headers and links them into the tool's
+`bin-runtime/<name>/env.toml` only. The solver still picks one version per
+package; only the realization differs. If only the tool needs the package, it
+has a single realization, for the tool's ABI. If the project needs it too, it
+has two: the project's, projected into `lib/lua/` as usual, and the tool's,
+which stays in the tool's scope. Project code never sees the tool's build.
+
+`moonstone.lock` records a tool's own realization with `scopes`, the tools it
+belongs to:
+
+```toml
+[[realization]]
+name = "luafilesystem"
+version = "1.9.0-1"
+lua_abi = "5.4"
+roles = ["tool"]
+scopes = ["moonstone/ballad"]
+```
+
+The field is written only when there is such a realization, so other locks
+are unchanged. A lock written before 0.11 holds only the project-ABI build of
+such a package: `moon sync --locked` refuses it (`LockfileOutOfSync`) and
+`moon sync` adds the tool's realization. Moonstone registry packages are not
+rebuilt: a tool's native dependency from a registry needs an artifact for the
+tool's `lua_abi`.
+
 ## Projection is by symlink, one file at a time
 
 Everything under `share/lua/`, `lib/lua/`, `lib/native/`, and `bin/` (except

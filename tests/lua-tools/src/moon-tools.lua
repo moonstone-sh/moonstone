@@ -577,10 +577,16 @@ end
 local function build_synthetic_luajit(output_dir)
   local artifact_name = "luajit-2.1.1783773675-any.tar.gz"
   local artifact_path = join(output_dir, artifact_name)
+  -- A test that needs this interpreter to evaluate LuaRocks metadata (it
+  -- runs rockspecs through the project's Lua) points
+  -- MOONSTONE_SYNTHETIC_LUAJIT_DELEGATE at a real Lua; the probe stays as is.
   local launcher = [[#!/bin/sh
 if [ "${1:-}" = "-e" ]; then
   printf '%s\n' 'LuaJIT synthetic runtime'
   exit 0
+fi
+if [ -n "${MOONSTONE_SYNTHETIC_LUAJIT_DELEGATE:-}" ]; then
+  exec "$MOONSTONE_SYNTHETIC_LUAJIT_DELEGATE" "$@"
 fi
 echo "synthetic LuaJIT accepts only the runtime probe" >&2
 exit 127
