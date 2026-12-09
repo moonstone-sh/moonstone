@@ -16,11 +16,14 @@ store, and deleting it is always safe.
 .moonstone/env/
   env.toml                 runtime identity, target flavor, projected package roots
   dependencies.toml        the projected closure, for tooling
-  bin/                     public binaries
+  bin/                     public and tool binaries (links, or launchers; see below)
+  bin-deps/<name>/env.toml     a binary's own scope: its closure's module paths
+  bin-runtime/<name>/env.toml  the same, for a binary on another interpreter
   libexec/<namespace>/<name>/  whole-package mounts, for stable references
   libexec/<name>/          namespace-less packages, and compatibility aliases
   share/lua/<version>/     Lua modules            → LUA_PATH
   share/lua/<version>/moonstone/  generated: target, project, variants
+  share/lua-tools/<version>/  tool modules, for the language server only (on no search path)
   lib/lua/<version>/       Lua C modules          → LUA_CPATH
   lib/native/              loadable native libraries → host loader path
 ```
@@ -31,10 +34,43 @@ store, and deleting it is always safe.
 `MOONSTONE_PACKAGE_ROOT_*` variable per projected package, and
 `MOONSTONE_TARGET` (the environment's flavor id; see below).
 
+## Binaries carry their own scope
+
+A binary from a `tool` dependency (or a public binary of a package) has its own
+closure: the libraries it requires and, possibly, an interpreter other than the
+project's. That closure is written to `bin-deps/<name>/env.toml`, or
+`bin-runtime/<name>/env.toml` for an isolated interpreter, and is **not**
+projected into the project's `share/lua/` or `lib/lua/`: project code, and any
+host that reads the environment (an editor, a game engine), sees only the
+project's own `runtime`, `dev`, and `helper` dependencies. Tool modules are
+linked into `share/lua-tools/<version>/` instead, which is on no search path;
+the `.luarc.json` that `moon init` writes lists it in `workspace.library`, so
+the language server still completes a tool's API (for example in a build
+script that `require`s it under `moon exec <tool>`). A `.luarc.json` written by
+an earlier version needs `".moonstone/env/share/lua-tools/<version>"` added to that
+list by hand.
+
+On Linux, macOS, and the BSDs, a binary that needs its scope (Lua modules or an
+interpreter) is projected as a small generated `sh` launcher instead of a
+link. The launcher applies the same environment `moon exec <name>` applies: the
+binary's scope first, then the project environment, then whatever the caller
+already had (`PATH`, `LUA_PATH`, `LUA_CPATH`, and any `LUA_PATH_5_x` /
+`LUA_CPATH_5_x` the caller set). The tool therefore behaves the same whether it
+is started by `moon exec`, by a plain or shell `moon run` script that calls
+several tools, by an editor, or from a shell with `.moonstone/env/bin` on
+`PATH`, with or without `moon` installed. The launcher locates the environment
+from its own path and references store paths only. Interpreter binaries (`lua`,
+`luajit`, `luac`) and binaries without a scope stay links. A path-linked
+tool gets the same treatment: the `bin/` scripts of a `kind = "bin"` checkout
+become launchers (its interpreter, its `src/` on `LUA_PATH`), and the shim of a
+`kind = "script"` checkout runs on the tool's declared interpreter, else the
+project's, never on whatever `lua` the caller has on `PATH`. Windows keeps links
+or copies: start Windows tools through `moon exec` or `moon run`.
+
 ## Projection is by symlink, one file at a time
 
-Everything under `share/lua/`, `lib/lua/`, `lib/native/`, and `bin/` is a
-symbolic link to the real file — in the immutable store for a registry
+Everything under `share/lua/`, `lib/lua/`, `lib/native/`, and `bin/` (except
+the launchers above) is a symbolic link to the real file — in the immutable store for a registry
 dependency, or in the developer's working tree for a `path:`/`link:`
 dependency. Under the module and library trees, directories are recreated and
 their contents linked individually rather than one directory being linked

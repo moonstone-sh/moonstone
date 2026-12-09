@@ -102,6 +102,23 @@ pub const RunCommand = struct {
             try moonstone.project.run_env.get_run_env(allocator, io, ".", env);
         defer run_env.deinit();
 
+        // A plain script runs its first word the way `moon exec` would, so a
+        // tool gets its own scope here too (POSIX launchers already carry it;
+        // this covers Windows and keeps both entry points identical). A
+        // command that does not parse is left to the executor, which reports
+        // it with its own guidance.
+        if (mt.findScript(s_name)) |script| if (!script.shell) {
+            if (moonstone.domain.script.commandArgv(allocator, script.command)) |command| {
+                defer moonstone.domain.script.freeArgv(allocator, command);
+                const exec_cmd = @import("exec.zig");
+                try exec_cmd.applyBinScopeEnv(allocator, io, &run_env, project_root.path, "bin-runtime", command[0]);
+                try exec_cmd.applyBinScopeEnv(allocator, io, &run_env, project_root.path, "bin-deps", command[0]);
+            } else |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {},
+            }
+        };
+
         const result = moonstone.project.script_executor.run(allocator, io, &mt, s_name, script_args, .{
             .environ_map = &run_env.env_map,
         }) catch |err| {

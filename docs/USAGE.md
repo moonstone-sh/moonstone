@@ -313,7 +313,7 @@ Roles prevent contamination. Moonstone does not dump every dependency into one g
 
 - **Runtime scope** — `runtime` libraries and modules
 - **Dev scope** — `dev` libraries available to test/build commands
-- **Tool scope** — `tool` executables (e.g., Ballad, formatters)
+- **Tool scope** — `tool` executables (e.g., Ballad, formatters). Their libraries stay in the tool's own scope, never in the project's `share/lua`; `env/bin/<tool>` applies that scope from any caller. See [`PROJECT_ENVIRONMENT.md`](PROJECT_ENVIRONMENT.md#binaries-carry-their-own-scope).
 - **Helper scope** — `helper` executables available to the runtime package
 - **External/Optional slots** — metadata only; not linked into the output closure
 

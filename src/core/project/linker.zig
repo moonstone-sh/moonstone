@@ -148,6 +148,36 @@ fn runtimeSpecFromArtifactManifest(
     return try allocator.dupe(u8, store_manifest.compat.runtime_version);
 }
 
+/// The bin directory of the interpreter a live-linked package runs on: the
+/// runtime its own moonstone.toml declares, else the project's.
+fn liveLinkRuntimeBinPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    index: driver_mod.StoreDriver,
+    source_path: []const u8,
+    project_runtime_bin_path: ?[]const u8,
+) !?[]const u8 {
+    const linked_manifest_path = try std.fs.path.join(allocator, &.{ source_path, "moonstone.toml" });
+    defer allocator.free(linked_manifest_path);
+    if (std.Io.Dir.cwd().access(io, linked_manifest_path, .{})) |_| {
+        const content = std.Io.Dir.cwd().readFileAlloc(io, linked_manifest_path, allocator, std.Io.Limit.limited(1024 * 1024)) catch null;
+        if (content) |c| {
+            defer allocator.free(c);
+            var linked_mt: ?manifest.MoonstoneToml = manifest.MoonstoneToml.parse(allocator, c) catch null;
+            defer if (linked_mt) |*lmt| lmt.deinit(allocator);
+            if (linked_mt) |*mt| {
+                const rt_spec = try std.fmt.allocPrint(allocator, "{s}@{s}", .{ mt.runtime.name, mt.runtime.version });
+                defer allocator.free(rt_spec);
+                if (rt_spec.len > 0) {
+                    if (try runtimeBinPathFromSpec(allocator, index, rt_spec)) |path| return path;
+                }
+            }
+        }
+    } else |_| {}
+    if (project_runtime_bin_path) |path| return try allocator.dupe(u8, path);
+    return null;
+}
+
 fn writeLiveLinkScope(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -158,6 +188,12 @@ fn writeLiveLinkScope(
     source_path: []const u8,
     lua_ver_dot: []const u8,
     project_runtime_bin_path: ?[]const u8,
+    /// For a tool's own executable (`<source>/bin/<name>`, projected as a
+    /// link): replace that link with a launcher applying this scope, so the
+    /// tool runs on its own interpreter with its `src/` on LUA_PATH from any
+    /// caller, as store tools do. Null for script shims, which carry their
+    /// own environment, and for helpers.
+    launcher: ?struct { entry: ScopeLauncher, target_path: []const u8 },
 ) !void {
     const scope_dir_rel = try std.fs.path.join(allocator, &.{ scope_root, bin_name });
     defer allocator.free(scope_dir_rel);
@@ -173,30 +209,8 @@ fn writeLiveLinkScope(
     const bin_dir_path = try std.fs.path.join(allocator, &.{ source_path, "bin" });
     defer allocator.free(bin_dir_path);
 
-    // Prefer the linked package's declared runtime; fall back to the project runtime.
-    var scoped_runtime_bin_path: ?[]const u8 = null;
+    const scoped_runtime_bin_path = try liveLinkRuntimeBinPath(allocator, io, index, source_path, project_runtime_bin_path);
     defer if (scoped_runtime_bin_path) |pth| allocator.free(pth);
-
-    const linked_manifest_path = try std.fs.path.join(allocator, &.{ source_path, "moonstone.toml" });
-    defer allocator.free(linked_manifest_path);
-    if (std.Io.Dir.cwd().access(io, linked_manifest_path, .{})) |_| {
-        const content = std.Io.Dir.cwd().readFileAlloc(io, linked_manifest_path, allocator, std.Io.Limit.limited(1024 * 1024)) catch null;
-        if (content) |c| {
-            defer allocator.free(c);
-            var linked_mt: ?manifest.MoonstoneToml = manifest.MoonstoneToml.parse(allocator, c) catch null;
-            defer if (linked_mt) |*lmt| lmt.deinit(allocator);
-            if (linked_mt) |*mt| {
-                const rt_spec = try std.fmt.allocPrint(allocator, "{s}@{s}", .{ mt.runtime.name, mt.runtime.version });
-                defer allocator.free(rt_spec);
-                if (rt_spec.len > 0) {
-                    scoped_runtime_bin_path = try runtimeBinPathFromSpec(allocator, index, rt_spec);
-                }
-            }
-        }
-    } else |_| {}
-    if (scoped_runtime_bin_path == null and project_runtime_bin_path != null) {
-        scoped_runtime_bin_path = try allocator.dupe(u8, project_runtime_bin_path.?);
-    }
 
     if (scoped_runtime_bin_path) |runtime_path| {
         const paths = [_][]const u8{ bin_dir_path, runtime_path };
@@ -218,9 +232,22 @@ fn writeLiveLinkScope(
     try writeTomlPathList(&aw.writer, "lua_path", &.{ src_lua_path, src_init_path, env_lua_path, env_init_path });
     try aw.writer.flush();
 
-    const file = try scope_dir.createFile(io, "env.toml", .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, aw.writer.buffer[0..aw.writer.end]);
+    {
+        const file = try scope_dir.createFile(io, "env.toml", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, aw.writer.buffer[0..aw.writer.end]);
+    }
+
+    if (comptime builtin.os.tag == .windows) return;
+    const tool = launcher orelse return;
+    // The launcher adds the project's share/lua and lib/lua itself.
+    const path_prepend: []const []const u8 = if (scoped_runtime_bin_path) |runtime_path|
+        &.{ bin_dir_path, runtime_path }
+    else
+        &.{bin_dir_path};
+    const content = try renderScopeLauncher(allocator, tool.entry.name, tool.target_path, tool.entry.lua_ver_dot, path_prepend, &.{ src_lua_path, src_init_path }, &.{});
+    defer allocator.free(content);
+    try writeScopeLauncher(io, tool.entry, content);
 }
 
 fn resolveScopedRuntimeBinPath(
@@ -496,6 +523,130 @@ fn writeTomlPathList(writer: *std.Io.Writer, key: []const u8, paths: []const []c
     try writer.print("]\n", .{});
 }
 
+/// Where a scoped binary is projected in `env/bin`, so its scope can replace
+/// the plain projection with a self-contained launcher.
+const ScopeLauncher = struct {
+    bin_dir: std.Io.Dir,
+    /// Entry name in `bin_dir`.
+    name: []const u8,
+    /// The project's Lua version directory (`5.4`, `5.1`), for its own
+    /// share/lua and lib/lua trees.
+    lua_ver_dot: []const u8,
+};
+
+/// POSIX single-quoted shell word.
+fn appendShellQuoted(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8) !void {
+    try out.append(allocator, '\'');
+    for (value) |c| {
+        if (c == '\'') try out.appendSlice(allocator, "'\\''") else try out.append(allocator, c);
+    }
+    try out.append(allocator, '\'');
+}
+
+/// The items joined by `separator`, each followed by one, as shell words that
+/// concatenate into a single argument (nothing when empty). Separators stay
+/// inside quotes: `;` is a command separator to the shell. Relative entries
+/// are relative to the project root and are anchored to `$project_root`, so
+/// they do not resolve against the caller's working directory.
+fn appendShellQuotedList(allocator: std.mem.Allocator, out: *std.ArrayList(u8), items: []const []const u8, separator: u8) !void {
+    var item_text = std.ArrayList(u8).empty;
+    defer item_text.deinit(allocator);
+    for (items) |item| {
+        if (!std.fs.path.isAbsolute(item)) try out.appendSlice(allocator, "\"$project_root\"/");
+        item_text.clearRetainingCapacity();
+        try item_text.appendSlice(allocator, item);
+        try item_text.append(allocator, separator);
+        try appendShellQuoted(allocator, out, item_text.items);
+    }
+}
+
+/// Renders the launcher that `env/bin/<name>` becomes for a scoped binary on
+/// POSIX hosts. It applies the same environment `moon exec <name>` would
+/// (the binary's scope first, then the project environment, then whatever the
+/// caller had) and execs the real binary, so the tool works from any caller:
+/// `moon run`, a shell script, an editor, a plain shell with env/bin on PATH.
+/// The env root is derived from the launcher's own location, so the file
+/// holds no project path; store paths are absolute, as in the scope file.
+fn renderScopeLauncher(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    target_path: []const u8,
+    lua_ver_dot: []const u8,
+    path_prepend: []const []const u8,
+    lua_paths: []const []const u8,
+    lua_cpaths: []const []const u8,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "#!/bin/sh\n# Generated by Moonstone (`moon sync`): runs `");
+    try out.appendSlice(allocator, name);
+    try out.appendSlice(allocator,
+        \\` with its own environment scope,
+        \\# the same one `moon exec` applies. Do not edit.
+        \\env_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+        \\project_root=$(dirname -- "$(dirname -- "$env_root")")
+        \\PATH=
+    );
+    try appendShellQuotedList(allocator, &out, path_prepend, ':');
+    try out.appendSlice(allocator, "\"$env_root/bin${PATH:+:$PATH}\"\nms_path=");
+    try appendShellQuotedList(allocator, &out, lua_paths, ';');
+    try out.print(allocator, "\"$env_root/share/lua/{s}/?.lua;$env_root/share/lua/{s}/?/init.lua;\"\nms_cpath=", .{ lua_ver_dot, lua_ver_dot });
+    try appendShellQuotedList(allocator, &out, lua_cpaths, ';');
+    try out.append(allocator, '"');
+    for (luaCmoduleExtensions()) |extension| {
+        try out.print(allocator, "$env_root/lib/lua/{s}/?{s};", .{ lua_ver_dot, extension });
+    }
+    // Lua 5.2+ reads LUA_PATH_5_x before LUA_PATH when it is set (moon exec
+    // and moon run set it), so the scope goes in front of both.
+    try out.appendSlice(allocator,
+        \\"
+        \\LUA_PATH="$ms_path${LUA_PATH:-;}"
+        \\LUA_CPATH="$ms_cpath${LUA_CPATH:-;}"
+        \\export PATH LUA_PATH LUA_CPATH
+        \\for v in 5_2 5_3 5_4 5_5; do
+        \\  eval "set=\${LUA_PATH_$v+x}"; [ -z "$set" ] || eval "export LUA_PATH_$v=\"\$ms_path\$LUA_PATH_$v\""
+        \\  eval "set=\${LUA_CPATH_$v+x}"; [ -z "$set" ] || eval "export LUA_CPATH_$v=\"\$ms_cpath\$LUA_CPATH_$v\""
+        \\done
+    );
+    try out.appendSlice(allocator, "\nexec ");
+    try appendShellQuoted(allocator, &out, target_path);
+    try out.appendSlice(allocator, " \"$@\"\n");
+    return out.toOwnedSlice(allocator);
+}
+
+fn writeScopeLauncher(io: std.Io, launcher: ScopeLauncher, content: []const u8) !void {
+    // Remove the projected entry first: it is a symlink into the store, and
+    // writing through it would modify an immutable artifact.
+    launcher.bin_dir.deleteFile(io, launcher.name) catch |err| {
+        if (err != error.FileNotFound) return err;
+    };
+    const file = try launcher.bin_dir.createFile(io, launcher.name, .{ .exclusive = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, content);
+    try file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+}
+
+test "scope launchers apply the scope, then the project env, then the caller's" {
+    const allocator = std.testing.allocator;
+    const text = try renderScopeLauncher(
+        allocator,
+        "luacheck",
+        "/store/luacheck-1.2.0/files/bin/luacheck",
+        "5.1",
+        &.{"/store/luacheck-1.2.0/files/bin"},
+        &.{ "/store/luacheck-1.2.0/files/share/lua/5.1/?.lua", "/store/it's/?.lua", ".moonstone/env/share/lua/5.1/?.lua" },
+        &.{"/store/lfs/files/lib/lua/5.1/?.so"},
+    );
+    defer allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "#!/bin/sh\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "PATH='/store/luacheck-1.2.0/files/bin:'\"$env_root/bin${PATH:+:$PATH}\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "ms_path='/store/luacheck-1.2.0/files/share/lua/5.1/?.lua;''/store/it'\\''s/?.lua;'\"$project_root\"/'.moonstone/env/share/lua/5.1/?.lua;'\"$env_root/share/lua/5.1/?.lua;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"$project_root\"/'.moonstone/env/share/lua/5.1/?.lua;'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "ms_cpath='/store/lfs/files/lib/lua/5.1/?.so;'\"$env_root/lib/lua/5.1/?") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "exec '/store/luacheck-1.2.0/files/bin/luacheck' \"$@\"\n"));
+}
+
 fn writeRuntimeScope(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -509,6 +660,7 @@ fn writeRuntimeScope(
     runtime_bin_path: ?[]const u8,
     projected_artifacts: []const ProjectedArtifact,
     live_links: []const LiveLink,
+    launcher: ?ScopeLauncher,
 ) !void {
     const scope_dir_rel = try std.fs.path.join(allocator, &.{ scope_root, bin_name });
     defer allocator.free(scope_dir_rel);
@@ -595,6 +747,16 @@ fn writeRuntimeScope(
     const scope_toml_file = try scope_dir.createFile(io, "env.toml", .{});
     defer scope_toml_file.close(io);
     try scope_toml_file.writeStreamingAll(io, scope_aw.writer.buffer[0..scope_aw.writer.end]);
+
+    // A binary that needs Lua module paths or an isolated interpreter cannot
+    // run from a plain symlink outside `moon exec`. Windows keeps the plain
+    // projection: its launchers are a separate contract (see PROJECT_ENVIRONMENT.md).
+    if (comptime builtin.os.tag == .windows) return;
+    const scope_launcher = launcher orelse return;
+    if (lua_paths.items.len == 0 and lua_cpaths.items.len == 0 and effective_runtime_bin_path == null) return;
+    const content = try renderScopeLauncher(allocator, scope_launcher.name, bin_path, scope_launcher.lua_ver_dot, path_prepend.items, lua_paths.items, lua_cpaths.items);
+    defer allocator.free(content);
+    try writeScopeLauncher(io, scope_launcher, content);
 }
 fn writeLiveLinkScriptShim(
     allocator: std.mem.Allocator,
@@ -603,8 +765,23 @@ fn writeLiveLinkScriptShim(
     bin_name: []const u8,
     source_path: []const u8,
     script_command: []const u8,
+    /// The package's own interpreter (see liveLinkRuntimeBinPath), used when
+    /// its checkout has no synced environment of its own. Without it the shim
+    /// would fall back to whatever `lua` the caller has on PATH.
+    runtime_bin_path: ?[]const u8,
 ) !void {
     const entry = if (std.mem.startsWith(u8, script_command, "lua ")) script_command[4..] else script_command;
+    const exe_suffix = if (comptime builtin.os.tag == .windows) ".exe" else "";
+    var fallback_lua: []const u8 = try std.fmt.allocPrint(allocator, "lua{s}", .{exe_suffix});
+    defer allocator.free(fallback_lua);
+    if (runtime_bin_path) |runtime_dir| for ([_][]const u8{ "lua", "luajit" }) |interpreter| {
+        const candidate = try std.fmt.allocPrint(allocator, "{s}{c}{s}{s}", .{ runtime_dir, std.fs.path.sep, interpreter, exe_suffix });
+        if (std.Io.Dir.cwd().access(io, candidate, .{})) |_| {
+            allocator.free(fallback_lua);
+            fallback_lua = candidate;
+            break;
+        } else |_| allocator.free(candidate);
+    };
     const shim_name = if (comptime builtin.os.tag == .windows)
         try std.fmt.allocPrint(allocator, "{s}.cmd", .{bin_name})
     else
@@ -616,18 +793,18 @@ fn writeLiveLinkScriptShim(
         \\setlocal EnableExtensions DisableDelayedExpansion
         \\set "TOOL_ROOT={s}"
         \\set "LUA_BIN=%TOOL_ROOT%\\.moonstone\\env\\bin\\lua.exe"
-        \\if not exist "%LUA_BIN%" set "LUA_BIN=lua.exe"
+        \\if not exist "%LUA_BIN%" set "LUA_BIN={s}"
         \\set "LUA_PATH=%TOOL_ROOT%\\src\\?.lua;%TOOL_ROOT%\\src\\?\\init.lua;%LUA_PATH%;;"
         \\set "LUA_CPATH=%TOOL_ROOT%\\.moonstone\\env\\lib\\lua\\?.dll;%LUA_CPATH%;;"
         \\"%LUA_BIN%" "%TOOL_ROOT%\\{s}" %*
         \\exit /b %ERRORLEVEL%
         \\
-    , .{ source_path, entry }) else try std.fmt.allocPrint(allocator,
+    , .{ source_path, fallback_lua, entry }) else try std.fmt.allocPrint(allocator,
         \\#!/usr/bin/env sh
         \\set -eu
         \\TOOL_ROOT="{s}"
         \\LUA_BIN="$TOOL_ROOT/.moonstone/env/bin/lua"
-        \\if [ ! -x "$LUA_BIN" ]; then LUA_BIN="lua"; fi
+        \\if [ ! -x "$LUA_BIN" ]; then LUA_BIN="{s}"; fi
         \\
         \\LUA_PATH_STR="$TOOL_ROOT/src/?.lua;$TOOL_ROOT/src/?/init.lua"
         \\if [ -d "$TOOL_ROOT/.moonstone/env/share/lua" ]; then
@@ -653,7 +830,7 @@ fn writeLiveLinkScriptShim(
         \\
         \\exec "$LUA_BIN" "$TOOL_ROOT/{s}" "$@"
         \\
-    , .{ source_path, entry });
+    , .{ source_path, fallback_lua, entry });
     defer allocator.free(shim);
 
     bin_dir.deleteFile(io, shim_name) catch |err| {
@@ -938,11 +1115,20 @@ fn packageLocalName(pkg_name: []const u8) []const u8 {
 /// local development dependency has the same import surface as its packaged
 /// artifact.  Existing explicit projections win, which preserves collision
 /// precedence for the consuming project.
+/// Where a role's Lua modules are projected: the root tree on LUA_PATH, the
+/// language-server-only tree for tools, or nowhere.
+fn moduleTreeForPolicy(policy: @import("../domain/dependency_role.zig").ProjectionPolicy) ?[]const u8 {
+    if (policy.link_lua_modules_to_root) return "share/lua";
+    if (policy.expose_tool_scope) return "share/lua-tools";
+    return null;
+}
+
 fn projectLiveSourceModules(
     allocator: std.mem.Allocator,
     io: std.Io,
     env_dir: std.Io.Dir,
     source_path: []const u8,
+    module_tree: []const u8,
     lua_ver_dot: []const u8,
 ) !void {
     const source_src = try std.fs.path.join(allocator, &.{ source_path, "src" });
@@ -955,11 +1141,14 @@ fn projectLiveSourceModules(
         return err;
     };
     defer source_dir.close(io);
+    const tree_root = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot });
+    defer allocator.free(tree_root);
+    try env_dir.createDirPath(io, tree_root);
 
     var entries = source_dir.iterate();
     while (try entries.next(io)) |entry| {
         if (entry.kind != .directory and (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".lua"))) continue;
-        const destination = try std.fs.path.join(allocator, &.{ "share/lua", lua_ver_dot, entry.name });
+        const destination = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot, entry.name });
         defer allocator.free(destination);
         env_dir.access(io, destination, .{}) catch |err| {
             if (err != error.FileNotFound) return err;
@@ -1687,6 +1876,15 @@ pub fn link_project_env_at(
         }
         try projectExecutable(io, bin_dir, target_path, projected_name orelse name, comptime builtin.os.tag == .windows);
 
+        // Interpreter binaries (lua, luajit, luac) stay plain projections:
+        // they are the environment, not a tool that needs one.
+        const is_runtime_artifact = blk: {
+            var runtime_provision = try index.get_provision_runtime(entry.value_ptr.artifact_hash) orelse break :blk false;
+            runtime_provision.deinit(allocator);
+            break :blk true;
+        };
+        const public_launcher: ?ScopeLauncher = if (is_runtime_artifact) null else .{ .bin_dir = bin_dir, .name = projected_name orelse name, .lua_ver_dot = lua_ver_dot };
+
         // If this public binary comes from a package with an isolated runtime
         // that differs from the project runtime, create a bin-runtime scope so
         // `moon exec` can prepend the correct runtime bin directory.
@@ -1699,7 +1897,7 @@ pub fn link_project_env_at(
             break :blk true;
         } else false;
         if (needs_isolated_scope) {
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, target_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, projected_artifacts, live_links);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, target_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, projected_artifacts, live_links, public_launcher);
         } else {
             // Runtimes match, so no *isolation* is needed -- but this
             // package's OWN transitive `role=runtime` dependencies still
@@ -1714,7 +1912,7 @@ pub fn link_project_env_at(
             // NO bin-runtime scope (it's flat-PATH-discoverable and not
             // "isolated"), so reusing that directory here would wrongly
             // start reporting it as isolated too.
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, target_path, entry.value_ptr.artifact_hash, true, null, projected_artifacts, live_links);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, target_path, entry.value_ptr.artifact_hash, true, null, projected_artifacts, live_links, public_launcher);
         }
     }
 
@@ -1738,6 +1936,7 @@ pub fn link_project_env_at(
             projected_name = try std.fmt.allocPrint(allocator, "{s}{s}", .{ name, extension });
         }
         try projectExecutable(io, bin_dir, provision_path, projected_name orelse name, comptime builtin.os.tag == .windows);
+        const tool_launcher: ScopeLauncher = .{ .bin_dir = bin_dir, .name = projected_name orelse name, .lua_ver_dot = lua_ver_dot };
 
         // If this tool binary comes from a package with an isolated runtime
         // that differs from the project runtime, create a bin-runtime scope so
@@ -1751,9 +1950,9 @@ pub fn link_project_env_at(
             break :blk true;
         } else false;
         if (needs_isolated_scope) {
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, provision_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, projected_artifacts, live_links);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-runtime", name, provision_path, entry.value_ptr.artifact_hash, true, scoped_runtime_bin_path, projected_artifacts, live_links, tool_launcher);
         } else {
-            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, provision_path, entry.value_ptr.artifact_hash, true, null, projected_artifacts, live_links);
+            try writeRuntimeScope(allocator, io, env_dir, index, "bin-deps", name, provision_path, entry.value_ptr.artifact_hash, true, null, projected_artifacts, live_links, tool_launcher);
         }
     }
 
@@ -1762,7 +1961,7 @@ pub fn link_project_env_at(
     while (hit.next()) |entry| {
         const bin_name = entry.key_ptr.*;
         const bin_info = entry.value_ptr.*;
-        try writeRuntimeScope(allocator, io, env_dir, index, "bin-helper", bin_name, bin_info.path, bin_info.artifact_hash, true, null, projected_artifacts, live_links);
+        try writeRuntimeScope(allocator, io, env_dir, index, "bin-helper", bin_name, bin_info.path, bin_info.artifact_hash, true, null, projected_artifacts, live_links, null);
     }
 
     // 4b. Link C modules from store artifacts
@@ -1906,9 +2105,12 @@ pub fn link_project_env_at(
             // A bin package's Lua modules are part of what it provides, as in
             // its registry artifact: project them for roles that link modules
             // into the project (a `runtime` path dependency on a CLI package
-            // that is also a library, such as Clingy).
-            if (policy.link_lua_modules_to_root and !policy.metadata_only) {
-                try projectLiveSourceModules(allocator, io, env_dir, ll.source_path, lua_ver_dot);
+            // that is also a library, such as Clingy). A tool's modules go to
+            // share/lua-tools only (language server, never LUA_PATH).
+            if (!policy.metadata_only) {
+                if (moduleTreeForPolicy(policy)) |module_tree| {
+                    try projectLiveSourceModules(allocator, io, env_dir, ll.source_path, module_tree, lua_ver_dot);
+                }
             }
 
             // For binary packages, link binaries from source project's bin/ or specified path
@@ -1928,9 +2130,12 @@ pub fn link_project_env_at(
                 defer allocator.free(src_file);
                 try projectFile(io, bin_dir, src_file, sub_entry.name);
                 if (policy.expose_tool_scope) {
-                    try writeLiveLinkScope(allocator, io, env_dir, index, "bin-runtime", sub_entry.name, ll.source_path, lua_ver_dot, project_runtime_bin_path);
+                    try writeLiveLinkScope(allocator, io, env_dir, index, "bin-runtime", sub_entry.name, ll.source_path, lua_ver_dot, project_runtime_bin_path, .{
+                        .entry = .{ .bin_dir = bin_dir, .name = sub_entry.name, .lua_ver_dot = lua_ver_dot },
+                        .target_path = src_file,
+                    });
                 } else if (policy.expose_helper_scope) {
-                    try writeLiveLinkScope(allocator, io, env_dir, index, "bin-helper", sub_entry.name, ll.source_path, lua_ver_dot, project_runtime_bin_path);
+                    try writeLiveLinkScope(allocator, io, env_dir, index, "bin-helper", sub_entry.name, ll.source_path, lua_ver_dot, project_runtime_bin_path, null);
                 }
             }
         } else if (ll.pkg_kind == .lib or ll.pkg_kind == .script) {
@@ -1938,14 +2143,20 @@ pub fn link_project_env_at(
                 const bin_name = packageLocalName(ll.pkg_name);
                 if (try liveLinkScriptCommand(allocator, io, ll.source_path)) |script_command| {
                     defer allocator.free(script_command);
-                    try writeLiveLinkScriptShim(allocator, io, bin_dir, bin_name, ll.source_path, script_command);
+                    const shim_runtime = try liveLinkRuntimeBinPath(allocator, io, index, ll.source_path, project_runtime_bin_path);
+                    defer if (shim_runtime) |path| allocator.free(path);
+                    try writeLiveLinkScriptShim(allocator, io, bin_dir, bin_name, ll.source_path, script_command, shim_runtime);
                     if (policy.expose_tool_scope) {
-                        try writeLiveLinkScope(allocator, io, env_dir, index, "bin-runtime", bin_name, ll.source_path, lua_ver_dot, project_runtime_bin_path);
+                        try writeLiveLinkScope(allocator, io, env_dir, index, "bin-runtime", bin_name, ll.source_path, lua_ver_dot, project_runtime_bin_path, null);
                     } else if (policy.expose_helper_scope) {
-                        try writeLiveLinkScope(allocator, io, env_dir, index, "bin-helper", bin_name, ll.source_path, lua_ver_dot, project_runtime_bin_path);
+                        try writeLiveLinkScope(allocator, io, env_dir, index, "bin-helper", bin_name, ll.source_path, lua_ver_dot, project_runtime_bin_path, null);
                     }
                 }
             }
+
+            // A tool's modules reach it through its shim and bin-runtime scope;
+            // for the project they go to share/lua-tools (language server only).
+            const module_tree = moduleTreeForPolicy(policy) orelse continue;
 
             // For library packages, link lua modules from source project's src/
             const local_name = packageLocalName(ll.pkg_name);
@@ -1961,10 +2172,10 @@ pub fn link_project_env_at(
             const names_slice = if (std.mem.eql(u8, module_name_hyphen, module_name_underscore)) names[0..1] else names[0..2];
 
             for (names_slice) |name| {
-                const module_dir_name = try std.fmt.allocPrint(allocator, "share/lua/{s}/{s}", .{ lua_ver_dot, name });
+                const module_dir_name = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ module_tree, lua_ver_dot, name });
                 defer allocator.free(module_dir_name);
 
-                const module_lua_name = try std.fmt.allocPrint(allocator, "share/lua/{s}/{s}.lua", .{ lua_ver_dot, name });
+                const module_lua_name = try std.fmt.allocPrint(allocator, "{s}/{s}/{s}.lua", .{ module_tree, lua_ver_dot, name });
                 defer allocator.free(module_lua_name);
 
                 const module_subdir_path = try std.fs.path.join(allocator, &.{ ll.source_path, "src", name });
@@ -1990,7 +2201,7 @@ pub fn link_project_env_at(
                 // 2. Single-file layout: <source>/src/<module>.lua  (e.g. "moon init --template lib" output)
                 // Link the entry point even when a subdirectory also exists (e.g. ballad.lua + ballad/)
                 if (std.Io.Dir.cwd().access(io, module_single_path, .{})) |_| {
-                    const share_lua_dir = std.fs.path.dirname(module_lua_name) orelse "share/lua";
+                    const share_lua_dir = std.fs.path.dirname(module_lua_name) orelse module_tree;
                     env_dir.createDirPath(io, share_lua_dir) catch |create_err| {
                         return create_err;
                     };
@@ -2000,7 +2211,7 @@ pub fn link_project_env_at(
                 }
             }
 
-            try projectLiveSourceModules(allocator, io, env_dir, ll.source_path, lua_ver_dot);
+            try projectLiveSourceModules(allocator, io, env_dir, ll.source_path, module_tree, lua_ver_dot);
         }
     }
 
@@ -2035,9 +2246,18 @@ pub fn link_project_env_at(
         const policy = pa.role.getProjectionPolicy();
 
         if (policy.metadata_only) continue;
+        // Modules of roles linked to the root go to share/lua (LUA_PATH).
+        // A tool's modules reach the tool through its bin-deps/bin-runtime
+        // scope; they are projected to share/lua-tools only, a tree that is
+        // on no search path and exists for the language server (.luarc.json),
+        // so project code and hosts that read share/lua never see them.
+        const module_tree = moduleTreeForPolicy(policy) orelse continue;
 
         const art_path = try index.get_artifact_path(hash) orelse continue;
         defer allocator.free(art_path);
+        const tree_root = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot });
+        defer allocator.free(tree_root);
+        try env_dir.createDirPath(io, tree_root);
 
         const share_lua_files_path = try std.fs.path.join(allocator, &.{ art_path, "files", "share", "lua", lua_ver_dot });
         defer allocator.free(share_lua_files_path);
@@ -2045,7 +2265,7 @@ pub fn link_project_env_at(
             defer share_lua_dir.close(io);
             var it = share_lua_dir.iterate();
             while (try it.next(io)) |sub_entry| {
-                const mod_dest = try std.fs.path.join(allocator, &.{ "share/lua", lua_ver_dot, sub_entry.name });
+                const mod_dest = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot, sub_entry.name });
                 defer allocator.free(mod_dest);
                 const full_dest = try std.fs.path.join(allocator, &.{ env_path, mod_dest });
                 defer allocator.free(full_dest);
@@ -2085,7 +2305,7 @@ pub fn link_project_env_at(
             defer d.close(io);
             var it = d.iterate();
             while (try it.next(io)) |sub_entry| {
-                const mod_dest = try std.fs.path.join(allocator, &.{ "share/lua", lua_ver_dot, sub_entry.name });
+                const mod_dest = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot, sub_entry.name });
                 defer allocator.free(mod_dest);
                 const full_dest = try std.fs.path.join(allocator, &.{ env_path, mod_dest });
                 defer allocator.free(full_dest);
@@ -2118,7 +2338,7 @@ pub fn link_project_env_at(
                 if (sub_entry.kind != .directory) continue;
                 const mod_src = try std.fs.path.join(allocator, &.{ src_files_path, sub_entry.name });
                 defer allocator.free(mod_src);
-                const mod_dest = try std.fs.path.join(allocator, &.{ "share/lua", lua_ver_dot, sub_entry.name });
+                const mod_dest = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot, sub_entry.name });
                 defer allocator.free(mod_dest);
 
                 const full_dest = try std.fs.path.join(allocator, &.{ env_path, mod_dest });
@@ -2147,7 +2367,7 @@ pub fn link_project_env_at(
             while (try libexec_it.next(io)) |sub_entry| {
                 const mod_src = try std.fs.path.join(allocator, &.{ libexec_src_path, sub_entry.name });
                 defer allocator.free(mod_src);
-                const mod_dest = try std.fs.path.join(allocator, &.{ "share/lua", lua_ver_dot, sub_entry.name });
+                const mod_dest = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot, sub_entry.name });
                 defer allocator.free(mod_dest);
 
                 const full_dest = try std.fs.path.join(allocator, &.{ env_path, mod_dest });
@@ -2180,7 +2400,7 @@ pub fn link_project_env_at(
             while (try libexec_it.next(io)) |sub_entry| {
                 const mod_src = try std.fs.path.join(allocator, &.{ libexec_lua_path, sub_entry.name });
                 defer allocator.free(mod_src);
-                const mod_dest = try std.fs.path.join(allocator, &.{ "share/lua", lua_ver_dot, sub_entry.name });
+                const mod_dest = try std.fs.path.join(allocator, &.{ module_tree, lua_ver_dot, sub_entry.name });
                 defer allocator.free(mod_dest);
 
                 const full_dest = try std.fs.path.join(allocator, &.{ env_path, mod_dest });
@@ -2929,7 +3149,7 @@ test "live-link shim uses the target launcher without hardcoded Lua versions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try writeLiveLinkScriptShim(allocator, io, tmp.dir, "dummy_bin", "/fake/source", "lua src/main.lua");
+    try writeLiveLinkScriptShim(allocator, io, tmp.dir, "dummy_bin", "/fake/source", "lua src/main.lua", null);
 
     const shim_name = if (comptime builtin.os.tag == .windows) "dummy_bin.cmd" else "dummy_bin";
     const content = try tmp.dir.readFileAlloc(io, shim_name, allocator, std.Io.Limit.limited(4096));
@@ -2942,7 +3162,34 @@ test "live-link shim uses the target launcher without hardcoded Lua versions" {
         try std.testing.expect(std.mem.indexOf(u8, content, "for d in \"$TOOL_ROOT/.moonstone/env/share/lua/\"*; do") != null);
         try std.testing.expect(std.mem.indexOf(u8, content, "share/lua/5.1/") == null);
         try std.testing.expect(std.mem.indexOf(u8, content, "share/lua/5.4/") == null);
+        try std.testing.expect(std.mem.indexOf(u8, content, "then LUA_BIN=\"lua\"; fi") != null);
     }
+}
+
+test "live-link shim falls back to the package's own interpreter, not the caller's lua" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A LuaJIT runtime ships `luajit` and no `lua`.
+    const interpreter = if (comptime builtin.os.tag == .windows) "runtime/luajit.exe" else "runtime/luajit";
+    try tmp.dir.createDirPath(io, "runtime");
+    try tmp.dir.writeFile(io, .{ .sub_path = interpreter, .data = "" });
+    try tmp.dir.createDirPath(io, "bin");
+    const runtime_dir = try tmp.dir.realPathFileAlloc(io, "runtime", allocator);
+    defer allocator.free(runtime_dir);
+    var bin_dir = try tmp.dir.openDir(io, "bin", .{});
+    defer bin_dir.close(io);
+
+    try writeLiveLinkScriptShim(allocator, io, bin_dir, "tool", "/fake/source", "lua src/main.lua", runtime_dir);
+
+    const shim_name = if (comptime builtin.os.tag == .windows) "tool.cmd" else "tool";
+    const content = try bin_dir.readFileAlloc(io, shim_name, allocator, std.Io.Limit.limited(4096));
+    defer allocator.free(content);
+    const expected = try std.fs.path.join(allocator, &.{ runtime_dir, std.fs.path.basename(interpreter) });
+    defer allocator.free(expected);
+    try std.testing.expect(std.mem.indexOf(u8, content, expected) != null);
 }
 
 test "scope module roots preserve dotted Lua module paths" {
