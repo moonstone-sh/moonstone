@@ -9,6 +9,21 @@ fn pathSeparator() u8 {
     return if (builtin.os.tag == .windows) ';' else ':';
 }
 
+fn isBareBinName(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.indexOfAny(u8, name, "/\\:*?\"<>|") == null;
+}
+
+test "isBareBinName accepts tool names and rejects paths" {
+    try std.testing.expect(isBareBinName("luacheck"));
+    try std.testing.expect(isBareBinName("ballad.exe"));
+    try std.testing.expect(!isBareBinName(""));
+    try std.testing.expect(!isBareBinName(".."));
+    try std.testing.expect(!isBareBinName("./greeter"));
+    try std.testing.expect(!isBareBinName("C:/hostedtoolcache/python.exe"));
+    try std.testing.expect(!isBareBinName("bin\\tool"));
+}
+
 /// Applies a linker-written scope's `env.toml` (`path_prepend`/`lua_path`/
 /// `lua_cpath`) to `run_env`, if that scope exists for `bin_name` under
 /// `scope_root_rel` (a project-relative path, e.g. ".moonstone/env/bin-runtime"
@@ -26,6 +41,11 @@ pub fn applyBinScopeEnv(
     scope_root_name: []const u8,
     bin_name: []const u8,
 ) !void {
+    // Scopes are keyed by bare binary names. A path (`./x`, `C:/py.exe`) or
+    // an empty word has no scope, and joining it would build a path Windows
+    // rejects outright (OBJECT_NAME_INVALID panics in std.Io).
+    if (!isBareBinName(bin_name)) return;
+
     const scope_env_path = try std.fs.path.join(allocator, &.{ project_root, ".moonstone", "env", scope_root_name, bin_name, "env.toml" });
     defer allocator.free(scope_env_path);
 
