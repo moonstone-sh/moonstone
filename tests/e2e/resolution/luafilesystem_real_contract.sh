@@ -129,4 +129,25 @@ moon exec -- lua -e '
   print("luafilesystem-replay-ok")
 ' | grep -q 'luafilesystem-replay-ok'
 
+echo "━━━ rebuild the locked LuaFileSystem artifact in a fresh store ━━━"
+# Another machine (a CI runner, a teammate) builds the module again from the
+# source rock in its own temporary workspace. The bytes must match the lock:
+# a debug build embeds the workspace and Zig cache paths and never replays.
+# Purge the module again and rebuild it with an empty Zig cache, through a
+# plain sync that checks the rebuilt bytes against the lock.
+FRESH_ZIG_CACHE="${WORKDIR}/fresh-xdg-cache"
+mkdir -p "${FRESH_ZIG_CACHE}"
+fresh() {
+    XDG_CACHE_HOME="${FRESH_ZIG_CACHE}" "$@"
+}
+LOCKED_ARTIFACT_HASH=$(awk '/^name = "luafilesystem"$/{f=1} f&&/^artifact_hash = /{print; exit}' moonstone.lock)
+rm -rf "$(dirname "${RESTORED_MANIFEST}")" .moonstone/env
+fresh moon sync
+test "$(awk '/^name = "luafilesystem"$/{f=1} f&&/^artifact_hash = /{print; exit}' moonstone.lock)" = "${LOCKED_ARTIFACT_HASH}"
+fresh moon exec -- lua -e '
+  local lfs = assert(require("lfs"))
+  assert(lfs.attributes(".", "mode") == "directory")
+  print("luafilesystem-fresh-store-ok")
+' | grep -q 'luafilesystem-fresh-store-ok'
+
 echo "━━━ ✓ Pinned LuaFileSystem materialization, execution, and replay passed ━━━"
