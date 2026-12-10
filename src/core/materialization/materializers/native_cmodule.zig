@@ -334,6 +334,12 @@ pub fn build(
 
     if (runtime_c_api.compilerDefine()) |define| try argv.append(allocator, define);
 
+    // Without an -O flag `zig cc` compiles in Debug mode and links the UBSan
+    // runtime, whose embedded source and Zig-cache paths differ per build, so
+    // the module's content hash never replays. -O2 is LuaRocks' own default;
+    // it goes first so a declared optimization flag still wins.
+    if (!has_optimization_flag(config.args)) try argv.append(allocator, "-O2");
+
     // Apply custom CFLAGS (stored in .args)
     for (config.args) |flag| {
         try append_external_path_flag(allocator, env_map, &argv, &expanded_flags, flag);
@@ -348,6 +354,11 @@ pub fn build(
         // The module closure already has Moonstone's content identity, so omit
         // that non-semantic linker note to keep source replay byte-stable.
         try argv.append(allocator, "-Wl,--build-id=none");
+        // -g0 covers the module's own objects, but the link still carries
+        // the local symbol table (STT_FILE entries name the per-build
+        // workspace) and DWARF from Zig's glibc stub objects. Exported
+        // symbols live in .dynsym, which stripping keeps.
+        try argv.append(allocator, "-Wl,--strip-all");
     }
 
     // Output path
@@ -454,6 +465,20 @@ pub fn build(
         // the valid signature, UUID, and linkedit closure replay byte-for-byte.
         try macos_signature.sign(allocator, io, output_abs_path, std.fs.path.basename(config.output.?.path));
     }
+}
+
+fn has_optimization_flag(args: []const []const u8) bool {
+    for (args) |flag| {
+        if (std.mem.startsWith(u8, flag, "-O")) return true;
+    }
+    return false;
+}
+
+test "native C modules default to an optimized, reproducible build" {
+    try std.testing.expect(!has_optimization_flag(&.{}));
+    try std.testing.expect(!has_optimization_flag(&.{ "-DLUA_COMPAT_5_3", "-I/usr/include" }));
+    try std.testing.expect(has_optimization_flag(&.{ "-DX", "-O3" }));
+    try std.testing.expect(has_optimization_flag(&.{"-Os"}));
 }
 
 test "macOS target detection is independent of the build host" {
