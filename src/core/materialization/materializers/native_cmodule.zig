@@ -23,6 +23,22 @@ fn is_elf_target(target: []const u8) bool {
         std.mem.indexOf(u8, target, "-dragonfly") != null;
 }
 
+/// Windows targets linked by Zig's MinGW-style driver (the `gnu` ABI, Zig's
+/// default for `-windows` and for a native Windows host). An MSVC-ABI target
+/// goes through lld-link, which does not take the GNU flags used below.
+fn is_windows_gnu_target(target: []const u8) bool {
+    if (std.mem.eql(u8, target, "native")) return builtin.os.tag == .windows;
+    return std.mem.endsWith(u8, target, "-windows-gnu") or std.mem.endsWith(u8, target, "-windows");
+}
+
+test "is_windows_gnu_target" {
+    try std.testing.expect(is_windows_gnu_target("x86_64-windows-gnu"));
+    try std.testing.expect(is_windows_gnu_target("aarch64-windows"));
+    try std.testing.expect(!is_windows_gnu_target("x86_64-windows-msvc"));
+    try std.testing.expect(!is_windows_gnu_target("x86_64-linux-gnu"));
+    try std.testing.expect(!is_windows_gnu_target("aarch64-macos"));
+}
+
 /// How a native Lua module gets the Lua C API.
 const LuaLinkPolicy = enum {
     /// ELF (Linux, BSD): leave lua_*/luaL_* undefined; the loading host
@@ -261,8 +277,11 @@ pub fn build(
     on_event: ?@import("../../resolution/options.zig").ResolveCallback,
     on_event_context: ?*anyopaque,
 ) !void {
-    const target_is_macos = is_macos_target(target);
-    const target_is_elf = is_elf_target(target);
+    // An empty target compiles for the build host, same as "native".
+    const host_target = if (target.len == 0) "native" else target;
+    const target_is_macos = is_macos_target(host_target);
+    const target_is_elf = is_elf_target(host_target);
+    const target_is_windows_gnu = is_windows_gnu_target(host_target);
 
     // 1. Resolve Lua headers path
     const lua_include = try find_lua_include(allocator, io, runtime_path);
@@ -358,6 +377,13 @@ pub fn build(
         // the local symbol table (STT_FILE entries name the per-build
         // workspace) and DWARF from Zig's glibc stub objects. Exported
         // symbols live in .dynsym, which stripping keeps.
+        try argv.append(allocator, "-Wl,--strip-all");
+    }
+    if (target_is_windows_gnu) {
+        // The linker writes a CodeView debug record naming the module's PDB
+        // with a GUID that changes on every link, so equal sources never
+        // produced equal DLLs. Stripping drops the record (and the symbol
+        // table); the exported luaopen_* functions stay in the export table.
         try argv.append(allocator, "-Wl,--strip-all");
     }
 
