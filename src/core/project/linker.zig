@@ -777,6 +777,13 @@ fn writeRuntimeScope(
             try appendUniqueOwnedPath(allocator, &lua_paths, try std.fs.path.join(allocator, &.{ absolute_module_root, "?.lua" }));
             try appendUniqueOwnedPath(allocator, &lua_paths, try std.fs.path.join(allocator, &.{ absolute_module_root, "?", "init.lua" }));
         }
+        if (provisions.lua_modules.len == 0) {
+            if (try fallbackModuleRoot(allocator, io, art_path, scope_artifact.name)) |module_root| {
+                defer allocator.free(module_root);
+                try appendUniqueOwnedPath(allocator, &lua_paths, try std.fs.path.join(allocator, &.{ module_root, "?.lua" }));
+                try appendUniqueOwnedPath(allocator, &lua_paths, try std.fs.path.join(allocator, &.{ module_root, "?", "init.lua" }));
+            }
+        }
         for (provisions.lua_cmodules) |provision| {
             const module_root = try provisionModuleRoot(allocator, provision) orelse continue;
             defer allocator.free(module_root);
@@ -1156,6 +1163,34 @@ fn appendPackageRoot(
         .key = key,
         .projection = projection,
     });
+}
+
+/// Packages that publish no `lua_module` provisions -- a `bin_lua` tool such
+/// as moonstone/clingy keeps its library under `libexec/clingy/src` -- are
+/// still projected into the environment by directory (see the fallbacks in
+/// the module projection below). A tool scope that depends on one needs the
+/// same directory on its own Lua path, or the tool's `require` fails when it
+/// runs through its launcher or `moon exec`. Returns the first directory the
+/// projection would use, as an absolute path.
+fn fallbackModuleRoot(allocator: std.mem.Allocator, io: std.Io, art_path: []const u8, pkg_name: []const u8) !?[]const u8 {
+    const local_name = packageLocalName(pkg_name);
+    const candidates = [_][]const []const u8{
+        &.{ art_path, "files", "lua" },
+        &.{ art_path, "files", "src" },
+        &.{ art_path, "files", "libexec", local_name, "src" },
+        &.{ art_path, "files", "libexec", local_name, "lua" },
+    };
+    for (candidates) |parts| {
+        const candidate = try std.fs.path.join(allocator, parts);
+        var dir = std.Io.Dir.openDirAbsolute(io, candidate, .{}) catch |err| {
+            allocator.free(candidate);
+            if (err == error.FileNotFound or err == error.NotDir) continue;
+            return err;
+        };
+        dir.close(io);
+        return candidate;
+    }
+    return null;
 }
 
 fn packageLocalName(pkg_name: []const u8) []const u8 {
