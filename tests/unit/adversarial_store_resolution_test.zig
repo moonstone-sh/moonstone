@@ -279,7 +279,7 @@ test "SemVer Maximization in Store Resolution: numerical ordering 1.10.0 vs 1.9.
 
     // 1. Query with ^1.0.0 -> must maximize to 1.10.1 (not 1.9.0 which is lexicographically higher than 1.10.1)
     {
-        var resolved = try coordinator.tryResolveFromStore("numsemver", "^1.0.0", .moonstone, driver, .{}, &.{});
+        var resolved = try coordinator.tryResolveFromStore("numsemver", "^1.0.0", .moonstone, driver, .{}, &.{}, null);
         try std.testing.expect(resolved != null);
         defer if (resolved) |*c| c.deinit(allocator);
         try std.testing.expectEqualStrings("1.10.1", resolved.?.version);
@@ -287,7 +287,7 @@ test "SemVer Maximization in Store Resolution: numerical ordering 1.10.0 vs 1.9.
 
     // 2. Query with <1.10.0 -> must maximize to 1.9.0
     {
-        var resolved = try coordinator.tryResolveFromStore("numsemver", "<1.10.0", .moonstone, driver, .{}, &.{});
+        var resolved = try coordinator.tryResolveFromStore("numsemver", "<1.10.0", .moonstone, driver, .{}, &.{}, null);
         try std.testing.expect(resolved != null);
         defer if (resolved) |*c| c.deinit(allocator);
         try std.testing.expectEqualStrings("1.9.0", resolved.?.version);
@@ -324,7 +324,7 @@ test "SemVer Maximization in Store Resolution: LuaRocks revisions 2.10-2 vs 2.10
     const coordinator = coordinator_mod.Coordinator.init(allocator, io);
 
     // Compare upstream versions numerically, then compare rock revisions.
-    var resolved = try coordinator.tryResolveFromStore("rockpkg", ">= 2.0, < 3.0", .rocks, driver, .{}, &.{});
+    var resolved = try coordinator.tryResolveFromStore("rockpkg", ">= 2.0, < 3.0", .rocks, driver, .{}, &.{}, null);
     try std.testing.expect(resolved != null);
     defer if (resolved) |*c| c.deinit(allocator);
     try std.testing.expectEqualStrings("2.10-2", resolved.?.version);
@@ -343,7 +343,7 @@ test "SemVer Maximization in Store Resolution: prunes missing disk paths" {
     );
 
     const coordinator = coordinator_mod.Coordinator.init(allocator, io);
-    const resolved = try coordinator.tryResolveFromStore("stalepkg", "*", .moonstone, driver, .{}, &.{});
+    const resolved = try coordinator.tryResolveFromStore("stalepkg", "*", .moonstone, driver, .{}, &.{}, null);
     try std.testing.expect(resolved == null);
 
     // Verify stale entry was purged from database
@@ -411,7 +411,7 @@ test "Store Candidate Registry Dependency Validation: filters unknown registries
 
     // 1. Without enterprise_internal in configured registries -> should reject candidate
     const empty_registries: []const registry.ResolvedRegistry = &.{};
-    const resolved_rejected = try coordinator.tryResolveFromStore("regdep_pkg", "*", .moonstone, driver, .{}, empty_registries);
+    const resolved_rejected = try coordinator.tryResolveFromStore("regdep_pkg", "*", .moonstone, driver, .{}, empty_registries, null);
     try std.testing.expect(resolved_rejected == null);
 
     // 2. With enterprise_internal in configured registries -> should accept candidate
@@ -424,7 +424,7 @@ test "Store Candidate Registry Dependency Validation: filters unknown registries
             .priority = 1,
         },
     };
-    var resolved_accepted = try coordinator.tryResolveFromStore("regdep_pkg", "*", .moonstone, driver, .{}, &configured_registries);
+    var resolved_accepted = try coordinator.tryResolveFromStore("regdep_pkg", "*", .moonstone, driver, .{}, &configured_registries, null);
     try std.testing.expect(resolved_accepted != null);
     defer if (resolved_accepted) |*c| c.deinit(allocator);
     try std.testing.expectEqualStrings("regdep_pkg", resolved_accepted.?.name);

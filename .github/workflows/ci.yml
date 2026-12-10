@@ -159,6 +159,9 @@ jobs:
       - name: Verify a bin_lua entry script is not projected as a module
         run: tests/e2e/commands/bin_lua_entry_projection.sh
 
+      - name: Verify a stored artifact from another registry does not satisfy a registry-named dependency
+        run: tests/e2e/commands/store_registry_isolation.sh
+
       - name: Verify registry priority resolution (unprefixed specs, transitive deps, declaration-order ties, locked replay)
         run: tests/e2e/commands/registry_priority_resolution.sh
 

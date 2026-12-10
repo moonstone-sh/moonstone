@@ -37,6 +37,8 @@ pub const SourcePayloadOptions = struct {
     rockspec: []const u8 = "",
     rockspec_hash: []const u8 = "",
     rockspec_payload_path: ?[]const u8 = null,
+    /// URL of the Moonstone registry that served the artifact.
+    registry: []const u8 = "",
 };
 
 /// Compute a deterministic recipe hash for artifacts.
@@ -537,6 +539,7 @@ pub fn commit_to_store_with_sources(
             .rockspec = source_payloads.rockspec,
             .rockspec_hash = source_payloads.rockspec_hash,
             .rockspec_payload = stored_rockspec_payload,
+            .registry = source_payloads.registry,
         },
         .compat = .{
             .runtime_version = runtime_version,

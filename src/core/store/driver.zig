@@ -134,6 +134,8 @@ pub const Candidate = struct {
     resolver: ?[]const u8 = null,
     source: ?[]const u8 = null,
     recipe_hash: ?[]const u8 = null,
+    /// The Moonstone registry URL the artifact came from, when recorded.
+    registry: ?[]const u8 = null,
     path: []const u8,
 
     pub fn deinit(self: *Candidate, allocator: std.mem.Allocator) void {
@@ -148,6 +150,7 @@ pub const Candidate = struct {
         if (self.resolver) |r| allocator.free(r);
         if (self.source) |s| allocator.free(s);
         if (self.recipe_hash) |h| allocator.free(h);
+        if (self.registry) |r| allocator.free(r);
         allocator.free(self.path);
 
         self.* = undefined;
@@ -322,6 +325,12 @@ pub const StoreDriver = struct {
             if (rc != c.SQLITE_OK) return sqliteError(rc);
             try self.exec("INSERT INTO schema_migrations (version) VALUES (3);", .{});
         }
+        if (current_version < 4) {
+            const schema_v4 = @embedFile("migrations/0004_artifact_registry.sql");
+            const rc = c.sqlite3_exec(self.db, schema_v4, null, null, null);
+            if (rc != c.SQLITE_OK) return sqliteError(rc);
+            try self.exec("INSERT INTO schema_migrations (version) VALUES (4);", .{});
+        }
 
         try self.exec("COMMIT;", .{});
     }
@@ -468,8 +477,8 @@ pub const StoreDriver = struct {
 
         const sql =
             \\INSERT OR REPLACE INTO artifacts
-            \\  (artifact_hash, name, version, kind, target, lua_abi, runtime, path, manifest_path, lua_api, runtime_artifact_hash, resolver, source, native_compat_required, recipe_hash)
-            \\VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            \\  (artifact_hash, name, version, kind, target, lua_abi, runtime, path, manifest_path, lua_api, runtime_artifact_hash, resolver, source, native_compat_required, recipe_hash, registry)
+            \\VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         ;
         var stmt: ?*c.sqlite3_stmt = null;
         if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.SQLitePrepareError;
@@ -493,6 +502,11 @@ pub const StoreDriver = struct {
         _ = c.sqlite3_bind_text(stmt, 13, sm.origin.source.ptr, @intCast(sm.origin.source.len), transient);
         _ = c.sqlite3_bind_int(stmt, 14, if (sm.compat.runtime_artifact_hash.len > 0) 1 else 0);
         _ = c.sqlite3_bind_text(stmt, 15, sm.artifact.recipe_hash.ptr, @intCast(sm.artifact.recipe_hash.len), transient);
+        if (sm.origin.registry.len > 0) {
+            _ = c.sqlite3_bind_text(stmt, 16, sm.origin.registry.ptr, @intCast(sm.origin.registry.len), transient);
+        } else {
+            _ = c.sqlite3_bind_null(stmt, 16);
+        }
 
         const step_res = c.sqlite3_step(stmt);
         if (step_res != c.SQLITE_DONE and step_res != c.SQLITE_ROW) return error.SQLiteStepError;
@@ -1063,7 +1077,7 @@ pub const StoreDriver = struct {
         else
             "ORDER BY version DESC, artifact_hash ASC";
 
-        const sql_text = try std.fmt.allocPrint(self.allocator, "SELECT artifact_hash, name, version, kind, target, lua_abi, lua_api, runtime, runtime_artifact_hash, resolver, source, recipe_hash, path FROM artifacts WHERE {s} {s};", .{ where_clause, order_by });
+        const sql_text = try std.fmt.allocPrint(self.allocator, "SELECT artifact_hash, name, version, kind, target, lua_abi, lua_api, runtime, runtime_artifact_hash, resolver, source, recipe_hash, path, registry FROM artifacts WHERE {s} {s};", .{ where_clause, order_by });
         defer self.allocator.free(sql_text);
         const sql = try self.allocator.dupeZ(u8, sql_text);
         defer self.allocator.free(sql);
@@ -1144,6 +1158,8 @@ pub const StoreDriver = struct {
             errdefer if (recipe_hash) |h| self.allocator.free(h);
             const path = try self.allocator.dupe(u8, std.mem.span(c.sqlite3_column_text(stmt, 12)));
             errdefer self.allocator.free(path);
+            const registry = if (c.sqlite3_column_text(stmt, 13)) |r| try self.allocator.dupe(u8, std.mem.span(r)) else null;
+            errdefer if (registry) |r| self.allocator.free(r);
 
             try candidates.append(self.allocator, .{
                 .artifact_hash = hash,
@@ -1158,6 +1174,7 @@ pub const StoreDriver = struct {
                 .resolver = resolver,
                 .source = source,
                 .recipe_hash = recipe_hash,
+                .registry = registry,
                 .path = path,
             });
         }
