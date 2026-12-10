@@ -26,6 +26,46 @@ fn joinRemoteUrl(allocator: std.mem.Allocator, root: []const u8, sub_path: []con
 }
 
 /// Resolved registry entry ready for use by the client.
+/// Whether a stored artifact may satisfy a dependency that names its
+/// registry (`registry = "moonstone"` in moonstone.toml, or `name:pkg`).
+/// `recorded` is the registry URL the artifact was fetched from (`[origin]
+/// registry` in its store manifest). When the named registry is a configured
+/// Moonstone registry, an artifact recorded from another URL is skipped: a
+/// version published to a local test registry (`moon registry --file ...
+/// publish`) must not satisfy a dependency on the real one. Artifacts with no
+/// recorded registry (other origins, or stored before Moonstone 0.11.4), and
+/// dependencies that name no registry, keep the store-first behavior.
+pub fn artifactFromRequestedRegistry(
+    recorded: ?[]const u8,
+    requested: ?[]const u8,
+    registries: []const ResolvedRegistry,
+) bool {
+    const url = recorded orelse return true;
+    if (url.len == 0) return true;
+    const name = requested orelse return true;
+    for (registries) |reg| {
+        if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
+        if (!std.mem.eql(u8, reg.name, name)) continue;
+        return std.mem.eql(u8, std.mem.trimEnd(u8, reg.url, "/"), std.mem.trimEnd(u8, url, "/"));
+    }
+    return true;
+}
+
+test "artifactFromRequestedRegistry keeps artifacts to the named registry" {
+    const regs = [_]ResolvedRegistry{
+        .{ .name = "moonstone", .resolver = "moonstone", .url = "https://registry.moonstone.sh/", .token = null, .priority = 0 },
+        .{ .name = "scratch", .resolver = "moonstone", .url = "file:///tmp/scratch", .token = null, .priority = 1 },
+    };
+    try std.testing.expect(artifactFromRequestedRegistry(null, "moonstone", &regs));
+    try std.testing.expect(artifactFromRequestedRegistry("", "moonstone", &regs));
+    try std.testing.expect(artifactFromRequestedRegistry("https://registry.moonstone.sh", "moonstone", &regs));
+    try std.testing.expect(!artifactFromRequestedRegistry("file:///tmp/scratch", "moonstone", &regs));
+    try std.testing.expect(artifactFromRequestedRegistry("file:///tmp/scratch", "scratch", &regs));
+    // No registry named, or one that is not configured: store-first as before.
+    try std.testing.expect(artifactFromRequestedRegistry("file:///tmp/scratch", null, &regs));
+    try std.testing.expect(artifactFromRequestedRegistry("file:///tmp/scratch", "elsewhere", &regs));
+}
+
 pub const ResolvedRegistry = struct {
     name: []const u8,
     resolver: []const u8,

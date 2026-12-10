@@ -266,7 +266,8 @@ pub const Materializer = struct {
         try blob_file.writeStreamingAll(self.io, blob);
         blob_file.close(self.io);
 
-        const source_payloads = try self.sourcePayloadOptions(&client, descriptor_path, desc, art, blob_path, tmp_path);
+        var source_payloads = try self.sourcePayloadOptions(&client, descriptor_path, desc, art, blob_path, tmp_path);
+        source_payloads.registry = registry_url;
         defer if (source_payloads.source_payload_path) |payload_path| {
             if (!std.mem.eql(u8, payload_path, blob_path)) self.allocator.free(payload_path);
         };

@@ -328,6 +328,7 @@ pub const RegistryProvider = struct {
 
         for (candidates) |c| {
             if (candidateHasMalformedRuntimeMetadata(c)) continue;
+            if (!registry.artifactFromRequestedRegistry(c.registry, requested_registry, self.registries)) continue;
             if (request.artifact_hash) |expected_hash| {
                 if (!std.mem.eql(u8, c.artifact_hash, expected_hash)) continue;
             }
@@ -649,6 +650,7 @@ pub const RegistryProvider = struct {
 
             for (local_candidates) |cand| {
                 if (candidateHasMalformedRuntimeMetadata(cand)) continue;
+                if (!registry.artifactFromRequestedRegistry(cand.registry, reg_constraint, self.registries)) continue;
                 // `--update` refreshes resolver metadata as well as versions.
                 // Keep cached candidates for normal/offline resolution, but
                 // let Moonstone registry and LuaRocks candidates be revisited

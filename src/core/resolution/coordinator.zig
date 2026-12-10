@@ -80,7 +80,7 @@ pub const Coordinator = struct {
         }
 
         // 1. Try local store first
-        if (try self.tryResolveFromStore(pkg_name, constraint, .moonstone, index, options, registries)) |cand| {
+        if (try self.tryResolveFromStore(pkg_name, constraint, .moonstone, index, options, registries, null)) |cand| {
             return cand;
         }
 
@@ -189,6 +189,7 @@ pub const Coordinator = struct {
         index: driver_mod.StoreDriver,
         options: options_mod.ResolveOptions,
         registries: []const registry.ResolvedRegistry,
+        requested_registry: ?[]const u8,
     ) !?candidate_mod.Candidate {
         const resolver_str: ?[]const u8 = switch (kind) {
             .moonstone => "moonstone",
@@ -226,6 +227,7 @@ pub const Coordinator = struct {
                     continue;
                 }
             }
+            if (!registry.artifactFromRequestedRegistry(cand.registry, requested_registry, registries)) continue;
             const is_rocks = kind == .rocks or (if (cand.resolver) |cr| std.mem.eql(u8, cr, "rocks") else false);
             if (is_rocks) {
                 if (!semver.matchesScheme(cand.version, constraint, .luarocks)) continue;
@@ -365,7 +367,7 @@ pub const Coordinator = struct {
         registry_identity: ?[]const u8,
     ) !candidate_mod.Candidate {
         // Check local store first for resolvers that can produce cached artifacts
-        if (try self.tryResolveFromStore(pkg_name, constraint, kind, index, options, registries)) |cand| {
+        if (try self.tryResolveFromStore(pkg_name, constraint, kind, index, options, registries, registry_identity)) |cand| {
             return cand;
         }
 
@@ -461,7 +463,7 @@ test "tryResolveFromStore selects maximal SemVer version" {
     );
 
     const coordinator = Coordinator.init(allocator, io);
-    var resolved = try coordinator.tryResolveFromStore("mypkg", ">=1.0.0", .moonstone, driver, .{}, &.{});
+    var resolved = try coordinator.tryResolveFromStore("mypkg", ">=1.0.0", .moonstone, driver, .{}, &.{}, null);
     try std.testing.expect(resolved != null);
     defer if (resolved) |*c| c.deinit(allocator);
 

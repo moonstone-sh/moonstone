@@ -1196,6 +1196,9 @@ pub const StoreManifest = struct {
         rockspec: []const u8 = "",
         rockspec_hash: []const u8 = "",
         rockspec_payload: []const u8 = "",
+        /// URL of the Moonstone registry the artifact was fetched from;
+        /// empty for other origins and for artifacts stored before 0.11.4.
+        registry: []const u8 = "",
     } = .{},
     compat: struct {
         runtime_version: []const u8 = "", // e.g. lua@5.4.7
@@ -1242,6 +1245,7 @@ pub const StoreManifest = struct {
         allocator.free(self.origin.rockspec);
         allocator.free(self.origin.rockspec_hash);
         allocator.free(self.origin.rockspec_payload);
+        allocator.free(self.origin.registry);
         allocator.free(self.compat.runtime_version);
         allocator.free(self.compat.interpreter_version);
         allocator.free(self.compat.lua_abi);
@@ -1282,6 +1286,7 @@ pub const StoreManifest = struct {
         if (self.origin.rockspec.len > 0) try @import("toml_string.zig").field(writer, "rockspec", self.origin.rockspec);
         if (self.origin.rockspec_hash.len > 0) try @import("toml_string.zig").field(writer, "rockspec_hash", self.origin.rockspec_hash);
         if (self.origin.rockspec_payload.len > 0) try @import("toml_string.zig").field(writer, "rockspec_payload", self.origin.rockspec_payload);
+        if (self.origin.registry.len > 0) try @import("toml_string.zig").field(writer, "registry", self.origin.registry);
 
         try writer.print("\n[compat]\n", .{});
         try writer.print("runtime_bundled = {}\n", .{self.compat.runtime_bundled});
