@@ -325,6 +325,28 @@ fn appendUniqueOwnedPath(allocator: std.mem.Allocator, paths: *std.ArrayList([]c
     try paths.append(allocator, path);
 }
 
+/// Whether `libexec/<local_name>/<sub>/<file_name>` is the entry script of
+/// one of the package's `bin_lua` provisions and not also its library: a
+/// single-file tool whose entry is `<local_name>.lua` stays a module.
+fn isBinLuaEntry(
+    allocator: std.mem.Allocator,
+    bin_luas: []const manifest.FeatureProvision,
+    local_name: []const u8,
+    sub: []const u8,
+    file_name: []const u8,
+) !bool {
+    if (bin_luas.len == 0) return false;
+    const stem = file_name[0 .. file_name.len - ".lua".len];
+    if (std.mem.eql(u8, stem, local_name)) return false;
+    const rel = try std.fmt.allocPrint(allocator, "libexec/{s}/{s}/{s}", .{ local_name, sub, file_name });
+    defer allocator.free(rel);
+    for (bin_luas) |provision| {
+        const entry = provision.entry_point orelse continue;
+        if (std.mem.eql(u8, entry, rel)) return true;
+    }
+    return false;
+}
+
 fn deinitProvisions(allocator: std.mem.Allocator, provisions: anytype) void {
     for (provisions.bins) |provision| {
         var mutable_provision = provision;
@@ -2456,6 +2478,12 @@ pub fn link_project_env_at(
             if (err != error.FileNotFound) return err;
         }
 
+        // A `bin_lua` tool's entry script (e.g. libexec/valua/src/main.lua)
+        // sits beside its library; it is not a module, so the libexec
+        // fallbacks below skip it rather than project a top-level `main`.
+        const provs = try index.get_provisions(hash);
+        defer deinitProvisions(allocator, provs);
+
         // Fallback 2: files/libexec/<local_name>/src/
         const local_name = packageLocalName(pa.name);
         const libexec_src_path = try std.fs.path.join(allocator, &.{ art_path, "files", "libexec", local_name, "src" });
@@ -2481,6 +2509,7 @@ pub fn link_project_env_at(
                         defer ddir.close(io);
                         try projectTree(allocator, io, ddir, mod_src);
                     } else if (sub_entry.kind == .file and std.mem.endsWith(u8, sub_entry.name, ".lua")) {
+                        if (try isBinLuaEntry(allocator, provs.bin_luas, local_name, "src", sub_entry.name)) continue;
                         try projectFile(io, env_dir, mod_src, mod_dest);
                     }
                 }
@@ -2514,6 +2543,7 @@ pub fn link_project_env_at(
                         defer ddir.close(io);
                         try projectTree(allocator, io, ddir, mod_src);
                     } else if (sub_entry.kind == .file and std.mem.endsWith(u8, sub_entry.name, ".lua")) {
+                        if (try isBinLuaEntry(allocator, provs.bin_luas, local_name, "lua", sub_entry.name)) continue;
                         try projectFile(io, env_dir, mod_src, mod_dest);
                     }
                 }

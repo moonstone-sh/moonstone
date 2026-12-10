@@ -76,7 +76,7 @@ grep -Fq "root = \"${REAL_DEP}\"" .moonstone/env/env.toml
 grep -Fq 'env = "MOONSTONE_PACKAGE_ROOT_ROOTED_LIB"' .moonstone/env/env.toml
 grep -Fq 'projection = "live"' .moonstone/env/env.toml
 "${MOON_BIN}" env --json | grep -Fq '"env":"MOONSTONE_PACKAGE_ROOT_ROOTED_LIB"'
-"${MOON_BIN}" env --shell bash | grep -Fq "export MOONSTONE_PACKAGE_ROOT_ROOTED_LIB=\"${REAL_DEP}\""
+"${MOON_BIN}" env --shell bash | grep -Fq "export MOONSTONE_PACKAGE_ROOT_ROOTED_LIB='${REAL_DEP}'"
 
 # `debug.getinfo` reports the consumer's environment, not the real package.
 OWN_SOURCE="$("${MOON_BIN}" exec -- lua -e 'io.write(require("rooted_lib").own_source)')"

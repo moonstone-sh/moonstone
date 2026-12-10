@@ -156,6 +156,9 @@ jobs:
       - name: Verify a tool's own transitive runtime dependencies are reachable
         run: tests/e2e/commands/tool_transitive_runtime_deps.sh
 
+      - name: Verify a bin_lua entry script is not projected as a module
+        run: tests/e2e/commands/bin_lua_entry_projection.sh
+
       - name: Verify registry priority resolution (unprefixed specs, transitive deps, declaration-order ties, locked replay)
         run: tests/e2e/commands/registry_priority_resolution.sh
 
