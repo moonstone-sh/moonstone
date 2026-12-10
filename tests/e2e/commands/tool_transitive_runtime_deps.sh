@@ -74,13 +74,56 @@ EOF
 
 "${MOON_BIN}" registry --file "${REGISTRY}" publish --descriptor "${WORKDIR}/lib-pkg/package.toml" --blob "${WORKDIR}/lib-pkg/blob.tar.gz"
 
+# --- example/shouter: a "bin" package that publishes only its bin_lua
+# entry point, with its library under libexec/shouter/src -- the shape of
+# moonstone/clingy, which Meteorite requires as a library. The environment
+# projects that directory by convention; a tool scope must put it on the
+# tool's Lua path too.
+mkdir -p "${WORKDIR}/shouter-pkg"
+mkdir -p "${WORKDIR}/shouter-src/bin" "${WORKDIR}/shouter-src/libexec/shouter/src"
+cat > "${WORKDIR}/shouter-src/libexec/shouter/src/shouter.lua" <<'LUA'
+return { shout = function(s) return string.upper(s) end }
+LUA
+cat > "${WORKDIR}/shouter-src/bin/shouter" <<'SH'
+#!/bin/sh
+exit 0
+SH
+chmod +x "${WORKDIR}/shouter-src/bin/shouter"
+tar -czf "${WORKDIR}/shouter-pkg/blob.tar.gz" -C "${WORKDIR}/shouter-src" .
+
+cat > "${WORKDIR}/shouter-pkg/package.toml" <<'EOF'
+[package]
+name = "example/shouter"
+version = "1.0.0"
+kind = "bin"
+
+[[artifacts]]
+id = "source"
+kind = "source"
+target = "any"
+format = "tar.gz"
+url = "placeholder.tar.gz"
+hash = "b3:placeholder"
+
+[artifacts.materialize]
+type = "archive"
+
+[[artifacts.provides]]
+kind = "bin_lua"
+name = "shouter"
+path = "bin/shouter"
+entry_point = "libexec/shouter/src/shouter.lua"
+EOF
+
+"${MOON_BIN}" registry --file "${REGISTRY}" publish --descriptor "${WORKDIR}/shouter-pkg/package.toml" --blob "${WORKDIR}/shouter-pkg/blob.tar.gz"
+
 # --- example/greeter-tool: a "bin" package depending on greeter-lib
 # (role=runtime), whose own entry point requires it.
 mkdir -p "${WORKDIR}/tool-pkg"
 mkdir -p "${WORKDIR}/tool-src/bin"
 cat > "${WORKDIR}/tool-src/bin/greeter-tool.lua" <<'LUA'
 #!/usr/bin/env lua
-print(require("greeter_lib").greet())
+print(require("shouter").shout(require("greeter_lib").greet()))
 LUA
 chmod +x "${WORKDIR}/tool-src/bin/greeter-tool.lua"
 tar -czf "${WORKDIR}/tool-pkg/blob.tar.gz" -C "${WORKDIR}/tool-src" .
@@ -112,6 +155,11 @@ path = "bin/greeter-tool.lua"
 
 [[dependencies]]
 name = "example/greeter-lib"
+constraint = "^1.0.0"
+role = "runtime"
+
+[[dependencies]]
+name = "example/shouter"
 constraint = "^1.0.0"
 role = "runtime"
 EOF
@@ -152,8 +200,8 @@ fi
 
 # End to end: actually running the tool must resolve require("greeter_lib").
 OUTPUT="$(cd "${PROJECT}" && "${MOON_BIN}" exec --dev -- greeter-tool)"
-if [[ "${OUTPUT}" != "hello from greeter_lib" ]]; then
-    echo "Fail: expected greeter-tool to print 'hello from greeter_lib', got: ${OUTPUT}" >&2
+if [[ "${OUTPUT}" != "HELLO FROM GREETER_LIB" ]]; then
+    echo "Fail: expected greeter-tool to print 'HELLO FROM GREETER_LIB', got: ${OUTPUT}" >&2
     exit 1
 fi
 
