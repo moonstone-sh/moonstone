@@ -90,6 +90,80 @@ pub const MaterializeResult = struct {
     }
 };
 
+/// The runtime's identity in a build recipe: the BLAKE3 hash of its store
+/// manifest, without the `[origin] registry` line. That line (added in
+/// Moonstone 0.11.4) records which registry URL served the runtime on this
+/// machine, provenance that differs between mirrors and machines; hashing it
+/// changed the recipe hash of every source-built package and broke their
+/// locks. Without it the bytes are those an older Moonstone wrote.
+fn runtimeManifestHash(allocator: std.mem.Allocator, io: std.Io, runtime_path: []const u8) ![]u8 {
+    const manifest_path = try std.fs.path.join(allocator, &.{ runtime_path, "manifest.toml" });
+    defer allocator.free(manifest_path);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, allocator, std.Io.Limit.limited(50 * 1024 * 1024));
+    defer allocator.free(content);
+    const identity = try withoutOriginRegistry(allocator, content);
+    defer allocator.free(identity);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(identity, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return std.fmt.allocPrint(allocator, "b3:{s}", .{&hex});
+}
+
+fn withoutOriginRegistry(allocator: std.mem.Allocator, content: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var in_origin = false;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "[")) in_origin = std.mem.eql(u8, trimmed, "[origin]");
+        if (in_origin and std.mem.startsWith(u8, trimmed, "registry") and
+            std.mem.startsWith(u8, std.mem.trimStart(u8, trimmed["registry".len..], " \t"), "=")) continue;
+        if (!first) try out.append(allocator, '\n');
+        first = false;
+        try out.appendSlice(allocator, line);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "runtime manifest identity ignores only the origin registry line" {
+    const allocator = std.testing.allocator;
+    const before =
+        \\[artifact]
+        \\name = "moonstone/lua"
+        \\
+        \\[origin]
+        \\resolver = "moonstone"
+        \\source = "blobs/b3/aa.tar.gz"
+        \\
+        \\[[dependencies]]
+        \\name = "x"
+        \\registry = "moonstone"
+        \\
+    ;
+    const after =
+        \\[artifact]
+        \\name = "moonstone/lua"
+        \\
+        \\[origin]
+        \\resolver = "moonstone"
+        \\source = "blobs/b3/aa.tar.gz"
+        \\registry = "https://registry.moonstone.sh/registry/v0"
+        \\
+        \\[[dependencies]]
+        \\name = "x"
+        \\registry = "moonstone"
+        \\
+    ;
+    const stripped = try withoutOriginRegistry(allocator, after);
+    defer allocator.free(stripped);
+    try std.testing.expectEqualStrings(before, stripped);
+    const unchanged = try withoutOriginRegistry(allocator, before);
+    defer allocator.free(unchanged);
+    try std.testing.expectEqualStrings(before, unchanged);
+}
+
 pub const Materializer = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -332,7 +406,7 @@ pub const Materializer = struct {
                     const zig_version = std.mem.trim(u8, zig_version_res.stdout, " \n\r");
 
                     const runtime_hash = if (had_runtime)
-                        try @import("../identity/hash.zig").blake3_file(self.allocator, self.io, try std.fs.path.join(self.allocator, &.{ rt_path, "manifest.toml" }))
+                        try runtimeManifestHash(self.allocator, self.io, rt_path)
                     else
                         "";
                     defer if (had_runtime) self.allocator.free(runtime_hash);
@@ -406,7 +480,7 @@ pub const Materializer = struct {
                     const cmake_version = std.mem.trim(u8, cmake_version_res.stdout, " \n\r");
 
                     const runtime_hash = if (had_runtime)
-                        try @import("../identity/hash.zig").blake3_file(self.allocator, self.io, try std.fs.path.join(self.allocator, &.{ rt_path, "manifest.toml" }))
+                        try runtimeManifestHash(self.allocator, self.io, rt_path)
                     else
                         "";
                     defer if (had_runtime) self.allocator.free(runtime_hash);
@@ -506,7 +580,7 @@ pub const Materializer = struct {
                 }
                 if (self.runtime_path) |rt_path| {
                     const runtime_hash = if (had_runtime)
-                        try @import("../identity/hash.zig").blake3_file(self.allocator, self.io, try std.fs.path.join(self.allocator, &.{ rt_path, "manifest.toml" }))
+                        try runtimeManifestHash(self.allocator, self.io, rt_path)
                     else
                         "";
                     defer if (had_runtime) self.allocator.free(runtime_hash);
