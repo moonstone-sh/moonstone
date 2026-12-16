@@ -165,6 +165,9 @@ jobs:
       - name: Verify a lock replays with the runtime from a registry mirror
         run: tests/e2e/commands/lock_replay_registry_mirror.sh
 
+      - name: Verify a path tool finds its own dependencies without a synced checkout
+        run: tests/e2e/commands/path_tool_dependency_modules.sh
+
       - name: Verify registry priority resolution (unprefixed specs, transitive deps, declaration-order ties, locked replay)
         run: tests/e2e/commands/registry_priority_resolution.sh
 
