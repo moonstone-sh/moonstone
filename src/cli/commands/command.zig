@@ -262,6 +262,7 @@ fn manifestErrorDetail(err: anyerror) ?[]const u8 {
         error.InvalidRuntimeAbi => "moonstone.toml [interpreter].abi must be a string.",
         error.LegacyDependencyRole => "dependency role 'dependency' is no longer supported; use 'runtime' or [dependencies.runtime].",
         error.InvalidDependencyRole => "dependency role must be one of: runtime, dev, tool, helper, external, optional.",
+        error.InvalidMoonstoneRequirement => "moonstone.toml [package].moonstone must be a version requirement string, such as \">=0.11\".",
         else => null,
     };
 }
@@ -291,6 +292,12 @@ pub fn reportError(
     detail: ?CliErrorDetail,
 ) !void {
     if (err == error.AlreadyReported or err == error.HealthCheckFailed) return;
+    if (err == error.ProjectRequiresNewerMoonstone or err == error.LockfileRequiresNewerMoonstone) {
+        if (@import("moonstone").diagnostics.version_incompatibility.take(allocator)) |incompatibility| {
+            defer incompatibility.deinit(allocator);
+            return reportVersionIncompatibility(allocator, io, stdout, json, err, about, incompatibility);
+        }
+    }
     const contextual_detail = if (detail == null) @import("moonstone").diagnostics.error_context.take(allocator) else null;
     defer if (contextual_detail) |msg| allocator.free(msg);
 
@@ -475,6 +482,105 @@ pub fn reportError(
             try stdout.print("Next: {s}\n", .{hint});
         }
     }
+}
+
+/// What to do when this Moonstone is too old: update it through the channel
+/// that installed it (`moon self update` refuses externally managed installs).
+fn updateMoonstoneHint(allocator: std.mem.Allocator) ![]u8 {
+    const build_options = @import("build_options");
+    if (build_options.installation_ownership == .externally_managed) {
+        return std.fmt.allocPrint(allocator, "Update Moonstone through {s}, then retry.", .{build_options.distribution_label});
+    }
+    return allocator.dupe(u8, "Update Moonstone with `moon self update --apply`, then retry.");
+}
+
+const VersionIncompatibility = @import("moonstone").diagnostics.version_incompatibility.Incompatibility;
+
+/// The explanation for `error.ProjectRequiresNewerMoonstone` and
+/// `error.LockfileRequiresNewerMoonstone`, without the "Error: " prefix.
+fn versionIncompatibilityMessage(allocator: std.mem.Allocator, incompatibility: VersionIncompatibility) ![]u8 {
+    return switch (incompatibility) {
+        .project => |p| std.fmt.allocPrint(
+            allocator,
+            "project '{s}' requires Moonstone {s} ([package].moonstone in moonstone.toml), but this is Moonstone {s}.",
+            .{ p.project, p.requirement, p.running },
+        ),
+        .lockfile => |l| if (l.generated_by) |writer|
+            std.fmt.allocPrint(
+                allocator,
+                "moonstone.lock was written by Moonstone {s}; this is Moonstone {s}, which cannot read it ({s}).",
+                .{ writer, l.running, l.cause },
+            )
+        else
+            std.fmt.allocPrint(
+                allocator,
+                "moonstone.lock has lockfile_version {d}, written by a newer Moonstone; this is Moonstone {s}, which reads lockfile_version 2 to {d}.",
+                .{ l.lockfile_version orelse 0, l.running, @import("moonstone").domain.lockfile.max_supported_version },
+            ),
+    };
+}
+
+fn reportVersionIncompatibility(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    json: bool,
+    err: CliError,
+    about: []const u8,
+    incompatibility: VersionIncompatibility,
+) !void {
+    const message = try versionIncompatibilityMessage(allocator, incompatibility);
+    defer allocator.free(message);
+    const recovery = try updateMoonstoneHint(allocator);
+    defer allocator.free(recovery);
+
+    if (!json) {
+        try stdout.print("Error: {s}\nNext: {s}\n", .{ message, recovery });
+        return;
+    }
+    var emitter = @import("ndjson.zig").Emitter.init(allocator, stdout, "command");
+    const err_name = @errorName(err);
+    const value = try std.mem.concat(allocator, u8, &.{ "error.", err_name });
+    defer allocator.free(value);
+    switch (incompatibility) {
+        .project => |p| try emitter.fail(io, about, value, .{
+            .kind = "requires_newer_moonstone",
+            .error_name = err_name,
+            .subject = "project",
+            .project = p.project,
+            .requirement = p.requirement,
+            .running_version = p.running,
+            .error_detail = message,
+            .recovery = recovery,
+        }),
+        .lockfile => |l| try emitter.fail(io, about, value, .{
+            .kind = "requires_newer_moonstone",
+            .error_name = err_name,
+            .subject = "lockfile",
+            .path = "moonstone.lock",
+            .generated_by = l.generated_by,
+            .lockfile_version = l.lockfile_version,
+            .cause = l.cause,
+            .running_version = l.running,
+            .error_detail = message,
+            .recovery = recovery,
+        }),
+    }
+}
+
+test "version incompatibility messages name both versions" {
+    const allocator = std.testing.allocator;
+    const project = try versionIncompatibilityMessage(allocator, .{ .project = .{ .project = "demo", .requirement = ">=0.12", .running = "0.11.7" } });
+    defer allocator.free(project);
+    try std.testing.expectEqualStrings("project 'demo' requires Moonstone >=0.12 ([package].moonstone in moonstone.toml), but this is Moonstone 0.11.7.", project);
+
+    const lockfile_message = try versionIncompatibilityMessage(allocator, .{ .lockfile = .{ .generated_by = "0.12.0", .lockfile_version = 3, .cause = "RealizationHashMismatch", .running = "0.11.7" } });
+    defer allocator.free(lockfile_message);
+    try std.testing.expectEqualStrings("moonstone.lock was written by Moonstone 0.12.0; this is Moonstone 0.11.7, which cannot read it (RealizationHashMismatch).", lockfile_message);
+
+    const format = try versionIncompatibilityMessage(allocator, .{ .lockfile = .{ .generated_by = null, .lockfile_version = 4, .cause = "UnsupportedLockfileVersion", .running = "0.11.7" } });
+    defer allocator.free(format);
+    try std.testing.expectEqualStrings("moonstone.lock has lockfile_version 4, written by a newer Moonstone; this is Moonstone 0.11.7, which reads lockfile_version 2 to 3.", format);
 }
 
 test "recovery hints stay actionable and deterministic" {

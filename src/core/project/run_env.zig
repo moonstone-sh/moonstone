@@ -152,6 +152,7 @@ fn getRunEnv(
 
     if (project_root) |pr| {
         // Project environment
+        try @import("discovery.zig").enforceMoonstoneRequirementAt(allocator, io, pr);
         const env_toml_path = try std.fs.path.join(allocator, &.{ pr, ".moonstone", "env", "env.toml" });
         defer allocator.free(env_toml_path);
 

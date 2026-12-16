@@ -25,6 +25,11 @@ test('manifest export fixture satisfies schema and Valibot', () => {
   assert.equal(manifest.contract, 'moonstone:manifest:v1');
   assert.equal(manifest.manifest.scripts[0]?.command, 'zig fmt --check . && zig build "$@"');
   assert.throws(() => parseManifestExport({ ...manifest, unexpected: true }));
+  assert.equal(manifest.manifest.project.moonstone, '>=0.11');
+  // Moonstone 0.11.7 and earlier do not export the field.
+  const { moonstone: _omitted, ...olderProject } = manifest.manifest.project;
+  const older = parseManifestExport({ ...manifest, manifest: { ...manifest.manifest, project: olderProject } });
+  assert.equal(older.manifest.project.moonstone, undefined);
 });
 
 test('manifest edit fixtures satisfy schemas and Valibot', () => {

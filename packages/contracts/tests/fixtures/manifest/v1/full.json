@@ -8,7 +8,8 @@
       "version": "0.1.0",
       "kind": "script",
       "description": null,
-      "readme": "REGISTRY_README.md"
+      "readme": "REGISTRY_README.md",
+      "moonstone": ">=0.11"
     },
     "runtime": { "name": "lua", "version": "5.4", "abi": "5.4" },
     "origin": { "kind": "git", "url": "https://example.test/service", "revision": "abc123", "hash": null },

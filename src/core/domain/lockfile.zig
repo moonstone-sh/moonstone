@@ -6,6 +6,9 @@ const manifest = @import("manifest.zig");
 const Kind = manifest.Kind;
 const replay_mod = @import("replay_contract.zig");
 
+/// The highest `lockfile_version` this Moonstone reads.
+pub const max_supported_version: u32 = 3;
+
 pub const LockEntry = struct {
     /// Stable semantic identity for one target-specific realization. This is
     /// intentionally independent of TOML ordering and formatting.
@@ -351,7 +354,7 @@ pub const LockFile = struct {
 
         const lockfile_version: u32 = blk: {
             if (root.get("lockfile_version")) |value| {
-                if (value != .integer or value.integer < 2 or value.integer > 3) return error.UnsupportedLockfileVersion;
+                if (value != .integer or value.integer < 2 or value.integer > max_supported_version) return error.UnsupportedLockfileVersion;
                 break :blk @intCast(value.integer);
             }
             break :blk 2;

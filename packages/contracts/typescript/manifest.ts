@@ -18,6 +18,9 @@ export const projectSchema = v.strictObject({
   kind: nonEmptyString,
   description: nullableString,
   readme: nullableString,
+  // `[package].moonstone`: the Moonstone versions the project supports.
+  // Absent from the output of Moonstone 0.11.7 and earlier.
+  moonstone: v.optional(nullableString),
 });
 
 export const runtimeSchema = v.strictObject({

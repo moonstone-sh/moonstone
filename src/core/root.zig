@@ -12,6 +12,7 @@ pub const domain = struct {
     pub const package_spec = @import("domain/package_spec.zig");
     pub const registry_name = @import("domain/registry_name.zig");
     pub const replay_contract = @import("domain/replay_contract.zig");
+    pub const moonstone_version = @import("domain/moonstone_version.zig");
 };
 
 pub const tools = struct {
@@ -28,6 +29,7 @@ pub const identity = struct {
 pub const diagnostics = struct {
     pub const profiler = @import("diagnostics/profiler.zig");
     pub const error_context = @import("diagnostics/error_context.zig");
+    pub const version_incompatibility = @import("diagnostics/version_incompatibility.zig");
 };
 
 pub const cache = struct {
