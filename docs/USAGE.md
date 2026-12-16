@@ -338,6 +338,77 @@ moon manifest apply --json --force < request.json
 The request carries the manifest `storage_revision` and bounded domain
 operations. It cannot address arbitrary TOML paths, which keeps project edits
 transactional and independent of storage formatting.
+
+## Moonstone version requirements
+
+A project can state which Moonstone versions it supports with `moonstone` in
+`[package]`:
+
+```toml
+[package]
+name = "my-app"
+version = "0.1.0"
+kind = "script"
+moonstone = ">=0.12"
+```
+
+The value is a version requirement in the dependency constraint syntax
+(`">=0.12"`, `">=0.12, <0.14"`, `"^0.12"`). Every command that locates the
+project (`sync`, `run`, `exec`, `env`, `add`, `remove`, `build`, `list`,
+`doctor`, `set`, `manifest`, `registry`, `orbit`) checks it first, before it
+reads the rest of the manifest, so a Moonstone that is too old stops with:
+
+```text
+Error: project 'my-app' requires Moonstone >=0.12 ([package].moonstone in moonstone.toml), but this is Moonstone 0.11.7.
+Next: Update Moonstone with `moon self update --apply`, then retry.
+```
+
+An installation managed by a package manager (e.g. Homebrew) is told to update
+through it instead. The field is optional and is a range, not a pin: Moonstone
+never installs another version by itself. A development build compares as the
+release version it reports in `moon version`, without its `-dev+...` suffix. A
+value that is not a version requirement fails with
+`InvalidMoonstoneRequirement`. `moon manifest export --json` reports the
+requirement as `project.moonstone`.
+
+### The Moonstone that wrote `moonstone.lock`
+
+`moonstone.lock` records the Moonstone version that last changed its content:
+
+```toml
+lockfile_version = 3
+generated_by = "0.12.0"
+```
+
+`generated_by` is not part of any realization hash. Re-resolving to the same
+content with a different Moonstone leaves the lockfile byte for byte as it was,
+so the field changes only when the lock itself does, and a lockfile from before
+the field gains it only when its content next changes. `moon lock export
+--json` reports it as `generated_by`. The lockfile stays at
+`lockfile_version = 3`.
+
+When a Moonstone cannot read a lockfile (for example a realization hash it
+computes differently, or a `lockfile_version` it does not know) and the
+lockfile names a later `generated_by`, or has a `lockfile_version` above the
+ones it reads, it says so instead of reporting only the low-level error:
+
+```text
+Error: moonstone.lock was written by Moonstone 0.12.0; this is Moonstone 0.11.7, which cannot read it (RealizationHashMismatch).
+Next: Update Moonstone with `moon self update --apply`, then retry.
+```
+
+A lockfile that this or an earlier Moonstone wrote keeps its original error.
+JSON output carries both cases as `requires_newer_moonstone`; see the
+[NDJSON protocol](CLI_NDJSON_PROTOCOL.md#43-moonstone-too-old).
+
+### Older Moonstones
+
+Moonstone 0.11.7 and earlier read neither field and ignore both: they neither
+enforce `[package].moonstone` nor explain a lockfile by its `generated_by`, so
+the check protects a project from the first Moonstone that has it onwards. An
+older Moonstone that rewrites `moonstone.toml` (`moon add`, `moon set`,
+`moon registry add`) drops `moonstone` from `[package]`, and one that rewrites
+`moonstone.lock` drops `generated_by`.
 # Global Tools
 
 Global tools are Moonstone packages installed into a shared tools project instead of the current project. They are useful for ecosystem commands such as `moonstone/love-importer` that you want to run from anywhere.

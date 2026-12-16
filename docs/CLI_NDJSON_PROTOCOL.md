@@ -208,6 +208,34 @@ Every entry in the `data` map may contain:
 | `target` | `string` | Target triple. |
 | `cache_hit` | `bool` | Was this already in the store? |
 
+### 4.3 Moonstone Too Old
+
+A command that uses a project fails before doing anything else when the
+project's `[package].moonstone` requirement excludes the running Moonstone,
+and a command that reads `moonstone.lock` fails when a later Moonstone wrote
+a lockfile this one cannot read (see
+[Moonstone version requirements](USAGE.md#moonstone-version-requirements)).
+Both end in one terminal `ERROR` whose `data.kind` is
+`"requires_newer_moonstone"`:
+
+```json
+{"kind":"ERROR","about":"sync","value":"error.ProjectRequiresNewerMoonstone","data":{"kind":"requires_newer_moonstone","error_name":"ProjectRequiresNewerMoonstone","subject":"project","project":"demo","requirement":">=0.12","running_version":"0.11.7","error_detail":"project 'demo' requires Moonstone >=0.12 ([package].moonstone in moonstone.toml), but this is Moonstone 0.11.7.","recovery":"Update Moonstone with `moon self update --apply`, then retry."},"terminator":true}
+{"kind":"ERROR","about":"sync","value":"error.LockfileRequiresNewerMoonstone","data":{"kind":"requires_newer_moonstone","error_name":"LockfileRequiresNewerMoonstone","subject":"lockfile","path":"moonstone.lock","generated_by":"0.12.0","lockfile_version":3,"cause":"RealizationHashMismatch","running_version":"0.11.7","error_detail":"moonstone.lock was written by Moonstone 0.12.0; this is Moonstone 0.11.7, which cannot read it (RealizationHashMismatch).","recovery":"Update Moonstone with `moon self update --apply`, then retry."},"terminator":true}
+```
+
+| Field | Subject | Description |
+|-------|---------|-------------|
+| `subject` | both | `"project"` or `"lockfile"`. |
+| `running_version` | both | Version of the Moonstone that failed. |
+| `recovery` | both | How to update; names the package manager for externally managed installations. |
+| `project`, `requirement` | project | Package name and its `[package].moonstone` requirement. |
+| `generated_by` | lockfile | Lockfile `generated_by`, or `null` when absent. |
+| `lockfile_version` | lockfile | Lockfile format version, or `null`. |
+| `cause` | lockfile | Error name this Moonstone hit reading the lockfile, e.g. `RealizationHashMismatch`, `UnsupportedLockfileVersion`. |
+
+A malformed requirement is `error.InvalidMoonstoneRequirement` with an
+`error_detail`.
+
 ---
 
 ## 5. Stream Terminators
@@ -601,6 +629,9 @@ with `target`, `runtime: true`, and `global: true`. Reference failures emit an
 | `error.permission-denied` | Cannot write store or project dir. |
 | `error.health-check-failed` | One or more doctor checks failed. |
 | `error.no-compatible-candidate` | No version satisfies constraints. |
+| `error.ProjectRequiresNewerMoonstone` | `[package].moonstone` excludes the running Moonstone (section 4.3). |
+| `error.LockfileRequiresNewerMoonstone` | A later Moonstone wrote a `moonstone.lock` this one cannot read (section 4.3). |
+| `error.InvalidMoonstoneRequirement` | `[package].moonstone` is not a version requirement string. |
 
 ## Appendix B: Terminator Rules
 

@@ -53,6 +53,10 @@ command migration and reinstall instructions.
   Lua interpreter, dependencies, and optional `[scripts]` entries.
 - `moonstone.lock` records the exact resolution, including package artifacts,
   hashes, target profiles, runtime ABI, and materialization details.
+- `[package].moonstone` in the manifest (e.g. `">=0.12"`) states the Moonstone
+  versions a project supports, and the lockfile records the Moonstone that
+  wrote it, so an older Moonstone stops with a clear message. See
+  [Moonstone version requirements](docs/USAGE.md#moonstone-version-requirements).
 - The global content-addressed store keeps immutable artifacts under the
   Moonstone data directory. Projects share these artifacts rather than copying
   them into each project.
