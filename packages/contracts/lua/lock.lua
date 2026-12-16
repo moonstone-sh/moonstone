@@ -6,6 +6,7 @@
 ---@field contract '"moonstone:lock:v1"'
 ---@field storage_revision MoonstoneLockStorageRevision
 ---@field lockfile_version integer
+---@field generated_by? string|nil
 ---@field packages MoonstoneLockedPackageV1[]
 ---@field profiles MoonstoneLockProfileV1[]
 

@@ -4252,15 +4252,8 @@ pub const SyncCommand = struct {
             next_lock.deduplicateRealizations();
             try next_lock.validateProfiles();
             next_lock.pruneUnreferencedRealizations();
-            var aw = std.Io.Writer.Allocating.init(allocator);
-            defer aw.deinit();
-            try next_lock.serialize(allocator, &aw.writer);
-
             // Publish a complete lockfile or keep the previous one intact.
-            var lock_file = try std.Io.Dir.cwd().createFileAtomic(io, "moonstone.lock", .{ .replace = true });
-            defer lock_file.deinit(io);
-            try lock_file.file.writeStreamingAll(io, aw.written());
-            try lock_file.replace(io);
+            try publishLock(allocator, io, &next_lock);
         } else if (lock_gains_scoped_realizations) {
             // A replayed lock that predates the tool-scoped realizations it
             // needs: record them in the replayed profile, leaving the rest as is.
@@ -4302,13 +4295,7 @@ pub const SyncCommand = struct {
             next_lock.deduplicateRealizations();
             try next_lock.validateProfiles();
             next_lock.pruneUnreferencedRealizations();
-            var aw = std.Io.Writer.Allocating.init(allocator);
-            defer aw.deinit();
-            try next_lock.serialize(allocator, &aw.writer);
-            var lock_file = try std.Io.Dir.cwd().createFileAtomic(io, "moonstone.lock", .{ .replace = true });
-            defer lock_file.deinit(io);
-            try lock_file.file.writeStreamingAll(io, aw.written());
-            try lock_file.replace(io);
+            try publishLock(allocator, io, &next_lock);
         }
 
         if (!target_is_host) {
@@ -6107,4 +6094,20 @@ test "runtime-only project can replay a fresh lock without dependencies" {
     const library = moonstone.domain.lockfile.LockEntry{ .name = "stale-library", .kind = .lib };
     try std.testing.expect(lockedEntriesDependenciesMatch(&.{}, &.{&runtime}));
     try std.testing.expect(!lockedEntriesDependenciesMatch(&.{}, &.{ &runtime, &library }));
+}
+
+/// Atomically writes `lock` as moonstone.lock, stamped with the running
+/// Moonstone unless only that stamp would change (see `lockfile.render`).
+fn publishLock(allocator: std.mem.Allocator, io: std.Io, lock: *moonstone.domain.lockfile.LockFile) !void {
+    const previous = std.Io.Dir.cwd().readFileAlloc(io, "moonstone.lock", allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (previous) |bytes| allocator.free(bytes);
+    const bytes = try moonstone.domain.lockfile.render(allocator, lock, previous);
+    defer allocator.free(bytes);
+    var lock_file = try std.Io.Dir.cwd().createFileAtomic(io, "moonstone.lock", .{ .replace = true });
+    defer lock_file.deinit(io);
+    try lock_file.file.writeStreamingAll(io, bytes);
+    try lock_file.replace(io);
 }

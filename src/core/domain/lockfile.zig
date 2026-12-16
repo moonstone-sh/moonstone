@@ -5,6 +5,8 @@ const writeTomlField = @import("toml_string.zig").field;
 const manifest = @import("manifest.zig");
 const Kind = manifest.Kind;
 const replay_mod = @import("replay_contract.zig");
+const moonstone_version = @import("moonstone_version.zig");
+const version_incompatibility = @import("../diagnostics/version_incompatibility.zig");
 
 /// The highest `lockfile_version` this Moonstone reads.
 pub const max_supported_version: u32 = 3;
@@ -91,6 +93,10 @@ const res_profile = @import("resolution_profile.zig");
 
 pub const LockFile = struct {
     version: u32 = 3,
+    /// The Moonstone version that last changed this lockfile's content
+    /// (`generated_by`). Informational: it is not part of any realization
+    /// hash, and a reader uses it only to explain a lockfile it cannot read.
+    generated_by: ?[]const u8 = null,
     packages: std.ArrayList(LockEntry) = .empty,
     profiles: std.ArrayList(res_profile.ResolutionProfile) = .empty,
     allocator: std.mem.Allocator,
@@ -102,6 +108,7 @@ pub const LockFile = struct {
     }
 
     pub fn deinit(self: *LockFile) void {
+        if (self.generated_by) |text| self.allocator.free(text);
         for (self.packages.items) |entry| {
             entry.deinit(self.allocator);
         }
@@ -247,7 +254,9 @@ pub const LockFile = struct {
         // Manual serialization to avoid comptime branch limit in toml.serialize
         // when the LockEntry struct has many fields.
         const emit_v3 = self.profiles.items.len > 0;
-        try writer.print("lockfile_version = {d}\n\n", .{if (emit_v3) @as(u32, 3) else @as(u32, 2)});
+        try writer.print("lockfile_version = {d}\n", .{if (emit_v3) @as(u32, 3) else @as(u32, 2)});
+        if (self.generated_by) |version| try writeTomlField(writer, "generated_by", version);
+        try writer.writeAll("\n");
         for (self.packages.items, 0..) |entry, i| {
             if (i > 0) try writer.print("\n", .{});
             if (emit_v3) {
@@ -340,7 +349,22 @@ pub const LockFile = struct {
         }
     }
 
+    /// Parses a lockfile. When this Moonstone cannot read it and a later
+    /// Moonstone wrote it (by `generated_by`, or a `lockfile_version` above
+    /// `max_supported_version`), the error is
+    /// `error.LockfileRequiresNewerMoonstone` and the details are recorded in
+    /// `diagnostics.version_incompatibility`.
     pub fn parse(allocator: std.mem.Allocator, content: []const u8) !LockFile {
+        return parseContent(allocator, content) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            if (try diagnoseNewerWriter(allocator, content, err, moonstone_version.running)) {
+                return error.LockfileRequiresNewerMoonstone;
+            }
+            return err;
+        };
+    }
+
+    fn parseContent(allocator: std.mem.Allocator, content: []const u8) !LockFile {
         if (content.len == 0) return LockFile.init(allocator);
         var parser = toml.Parser(toml.Table).init(allocator);
         defer parser.deinit();
@@ -360,6 +384,10 @@ pub const LockFile = struct {
             break :blk 2;
         };
         lf.version = lockfile_version;
+        if (root.get("generated_by")) |value| {
+            if (value != .string) return error.InvalidLockFile;
+            lf.generated_by = try allocator.dupe(u8, value.string);
+        }
 
         if (lockfile_version == 3 and root.get("package") != null) return error.InvalidLockFile;
         if (lockfile_version == 2 and root.get("realization") != null) return error.InvalidLockFile;
@@ -563,6 +591,78 @@ pub const LockFile = struct {
                 i += 1;
             }
         }
+    }
+};
+
+/// Records why `content` could not be read when a later Moonstone wrote it:
+/// its `generated_by` is newer than `running`, or its `lockfile_version` is
+/// above `max_supported_version`. Returns whether it recorded anything.
+fn diagnoseNewerWriter(allocator: std.mem.Allocator, content: []const u8, cause: anyerror, running: []const u8) !bool {
+    const header = (try moonstone_version.readLockfileHeader(allocator, content)) orelse return false;
+    defer header.deinit(allocator);
+    const newer_writer = if (header.generated_by) |writer| moonstone_version.isNewer(writer, running) else false;
+    const newer_format = if (header.lockfile_version) |version| version > max_supported_version else false;
+    if (!newer_writer and !newer_format) return false;
+    version_incompatibility.record(.{ .lockfile = .{
+        .generated_by = header.generated_by,
+        .lockfile_version = header.lockfile_version,
+        .cause = @errorName(cause),
+        .running = running,
+    } });
+    return true;
+}
+
+/// The bytes to write for `lock`, stamped `generated_by` with the running
+/// Moonstone. When they differ from `previous` (the lockfile on disk) only in
+/// `generated_by`, `previous` is returned unchanged, so re-resolving to the
+/// same content with another Moonstone does not rewrite the lockfile.
+pub fn render(allocator: std.mem.Allocator, lock: *LockFile, previous: ?[]const u8) ![]u8 {
+    return renderAs(allocator, lock, previous, moonstone_version.running);
+}
+
+fn renderAs(allocator: std.mem.Allocator, lock: *LockFile, previous: ?[]const u8, writer_version: []const u8) ![]u8 {
+    const stamp = try lock.allocator.dupe(u8, writer_version);
+    if (lock.generated_by) |old| lock.allocator.free(old);
+    lock.generated_by = stamp;
+
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    try lock.serialize(allocator, &output.writer);
+    if (previous) |bytes| {
+        if (equalIgnoringGeneratedBy(bytes, output.written())) return allocator.dupe(u8, bytes);
+    }
+    return allocator.dupe(u8, output.written());
+}
+
+fn equalIgnoringGeneratedBy(left: []const u8, right: []const u8) bool {
+    var left_lines = ContentLines{ .lines = std.mem.splitScalar(u8, left, '\n') };
+    var right_lines = ContentLines{ .lines = std.mem.splitScalar(u8, right, '\n') };
+    while (true) {
+        const l = left_lines.next();
+        const r = right_lines.next();
+        if (l == null or r == null) return l == null and r == null;
+        if (!std.mem.eql(u8, l.?, r.?)) return false;
+    }
+}
+
+/// The lines of a lockfile without its top-level `generated_by`.
+const ContentLines = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+    in_header: bool = true,
+
+    fn next(self: *ContentLines) ?[]const u8 {
+        while (self.lines.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            if (self.in_header) {
+                if (line.len > 0 and line[0] == '[') {
+                    self.in_header = false;
+                } else if (std.mem.startsWith(u8, line, "generated_by")) {
+                    continue;
+                }
+            }
+            return line;
+        }
+        return null;
     }
 };
 
@@ -912,4 +1012,169 @@ test "tool-scoped realizations round trip and keep unscoped identities unchanged
     // The project's own realization wins a by-name lookup.
     try std.testing.expectEqualStrings("5.1", reparsed.find("luafilesystem").?.lua_abi);
     try std.testing.expectEqualStrings("5.1", reparsed.findIgnoreCase("LuaFileSystem").?.lua_abi);
+}
+
+fn testLockContent(allocator: std.mem.Allocator, header: []const u8, realization_hash: ?[]const u8) ![]u8 {
+    var entry = LockEntry{
+        .name = try allocator.dupe(u8, "demo"),
+        .version = try allocator.dupe(u8, "1.0.0"),
+        .kind = .lib,
+        .recipe_hash = try allocator.dupe(u8, "b3:recipe"),
+        .artifact_hash = try allocator.dupe(u8, "b3:artifact"),
+        .runtime = try allocator.dupe(u8, "lua@5.4"),
+        .lua_abi = try allocator.dupe(u8, "lua54"),
+        .target = try allocator.dupe(u8, "x86_64-linux-gnu"),
+        .constellation = try allocator.dupe(u8, "default"),
+        .replay_mode = .artifact_only,
+    };
+    defer entry.deinit(allocator);
+    const computed = try computeRealizationHash(allocator, entry);
+    defer allocator.free(computed);
+    const hash = realization_hash orelse computed;
+    return std.fmt.allocPrint(allocator,
+        \\{s}
+        \\
+        \\[[realization]]
+        \\realization_hash = "{s}"
+        \\name = "demo"
+        \\version = "1.0.0"
+        \\kind = "lib"
+        \\recipe_hash = "b3:recipe"
+        \\artifact_hash = "b3:artifact"
+        \\replay_mode = "artifact_only"
+        \\runtime = "lua@5.4"
+        \\lua_abi = "lua54"
+        \\target = "x86_64-linux-gnu"
+        \\constellation = "default"
+        \\
+        \\[[profile]]
+        \\id = "x86_64-linux-gnu+lua@5.4+lua54"
+        \\target = "x86_64-linux-gnu"
+        \\runtime = "lua@5.4"
+        \\lua_abi = "lua54"
+        \\packages = [{{ name = "demo", version = "1.0.0", realization_hash = "{s}" }}]
+        \\edges = []
+        \\
+    , .{ header, hash, hash });
+}
+
+test "generated_by round-trips and stays out of realization identity" {
+    const allocator = std.testing.allocator;
+    const content = try testLockContent(allocator, "lockfile_version = 3\ngenerated_by = \"0.11.7\"", null);
+    defer allocator.free(content);
+    var lock = try LockFile.parse(allocator, content);
+    defer lock.deinit();
+    try std.testing.expectEqualStrings("0.11.7", lock.generated_by.?);
+
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    try lock.serialize(allocator, &output.writer);
+    try std.testing.expect(std.mem.startsWith(u8, output.written(), "lockfile_version = 3\ngenerated_by = \"0.11.7\"\n\n[[realization]]\n"));
+    try std.testing.expectEqualStrings(content, output.written());
+
+    // The same lock without the field has the same realization hashes.
+    const unstamped = try testLockContent(allocator, "lockfile_version = 3", null);
+    defer allocator.free(unstamped);
+    var plain = try LockFile.parse(allocator, unstamped);
+    defer plain.deinit();
+    try std.testing.expect(plain.generated_by == null);
+    try std.testing.expectEqualStrings(plain.packages.items[0].realization_hash, lock.packages.items[0].realization_hash);
+}
+
+test "a non-string generated_by is invalid" {
+    const allocator = std.testing.allocator;
+    const content = try testLockContent(allocator, "lockfile_version = 3\ngenerated_by = 11", null);
+    defer allocator.free(content);
+    try std.testing.expectError(error.InvalidLockFile, LockFile.parse(allocator, content));
+}
+
+test "render stamps changed content and keeps an unchanged lockfile byte for byte" {
+    const allocator = std.testing.allocator;
+    const previous = try testLockContent(allocator, "lockfile_version = 3\ngenerated_by = \"0.11.7\"", null);
+    defer allocator.free(previous);
+    var lock = try LockFile.parse(allocator, previous);
+    defer lock.deinit();
+
+    // Same content, written by another Moonstone: the file is kept as it is.
+    const kept = try renderAs(allocator, &lock, previous, "0.12.0");
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings(previous, kept);
+
+    // A lockfile from before generated_by is kept too when nothing changed.
+    const legacy = try testLockContent(allocator, "lockfile_version = 3", null);
+    defer allocator.free(legacy);
+    const legacy_kept = try renderAs(allocator, &lock, legacy, "0.12.0");
+    defer allocator.free(legacy_kept);
+    try std.testing.expectEqualStrings(legacy, legacy_kept);
+
+    // Changed content records the Moonstone that wrote it.
+    allocator.free(lock.packages.items[0].artifact_hash);
+    lock.packages.items[0].artifact_hash = try allocator.dupe(u8, "b3:other");
+    lock.packages.items[0].realization_hash = blk: {
+        allocator.free(lock.packages.items[0].realization_hash);
+        break :blk try computeRealizationHash(allocator, lock.packages.items[0]);
+    };
+    for (lock.profiles.items) |profile| {
+        allocator.free(profile.packages[0].realization_hash);
+        profile.packages[0].realization_hash = try allocator.dupe(u8, lock.packages.items[0].realization_hash);
+    }
+    const changed = try renderAs(allocator, &lock, previous, "0.12.0");
+    defer allocator.free(changed);
+    try std.testing.expect(std.mem.startsWith(u8, changed, "lockfile_version = 3\ngenerated_by = \"0.12.0\"\n"));
+
+    // No previous lockfile: stamped.
+    const fresh = try renderAs(allocator, &lock, null, "0.12.0");
+    defer allocator.free(fresh);
+    try std.testing.expectEqualStrings(changed, fresh);
+}
+
+test "a lockfile a newer Moonstone wrote fails with that explanation" {
+    const allocator = std.testing.allocator;
+    const content = try testLockContent(allocator, "lockfile_version = 3\ngenerated_by = \"99.0.0\"", "b3:written-by-another-preimage");
+    defer allocator.free(content);
+    try std.testing.expectError(error.RealizationHashMismatch, LockFile.parseContent(allocator, content));
+    try std.testing.expect(try diagnoseNewerWriter(allocator, content, error.RealizationHashMismatch, "0.11.7"));
+    const recorded = version_incompatibility.take(allocator).?;
+    defer recorded.deinit(allocator);
+    try std.testing.expectEqualStrings("99.0.0", recorded.lockfile.generated_by.?);
+    try std.testing.expectEqualStrings("RealizationHashMismatch", recorded.lockfile.cause);
+    try std.testing.expectEqualStrings("0.11.7", recorded.lockfile.running);
+
+    // Through the public entry point.
+    try std.testing.expectError(error.LockfileRequiresNewerMoonstone, LockFile.parse(allocator, content));
+    if (version_incompatibility.take(allocator)) |taken| taken.deinit(allocator);
+}
+
+test "a broken lockfile from the same or an older Moonstone keeps its own error" {
+    const allocator = std.testing.allocator;
+    const content = try testLockContent(allocator, "lockfile_version = 3\ngenerated_by = \"0.7.1\"", "b3:corrupt");
+    defer allocator.free(content);
+    try std.testing.expectError(error.RealizationHashMismatch, LockFile.parse(allocator, content));
+    const unstamped = try testLockContent(allocator, "lockfile_version = 3", "b3:corrupt");
+    defer allocator.free(unstamped);
+    try std.testing.expectError(error.RealizationHashMismatch, LockFile.parse(allocator, unstamped));
+}
+
+test "a later lockfile_version names the Moonstone that wrote it" {
+    const allocator = std.testing.allocator;
+    const content =
+        \\lockfile_version = 4
+        \\generated_by = "1.2.0"
+        \\
+        \\[[entry]]
+        \\name = "demo"
+        \\
+    ;
+    try std.testing.expectError(error.UnsupportedLockfileVersion, LockFile.parseContent(allocator, content));
+    try std.testing.expect(try diagnoseNewerWriter(allocator, content, error.UnsupportedLockfileVersion, "0.11.7"));
+    const recorded = version_incompatibility.take(allocator).?;
+    defer recorded.deinit(allocator);
+    try std.testing.expectEqual(@as(?i64, 4), recorded.lockfile.lockfile_version);
+    try std.testing.expectEqualStrings("1.2.0", recorded.lockfile.generated_by.?);
+
+    // Without generated_by the format version alone is enough.
+    try std.testing.expectError(error.LockfileRequiresNewerMoonstone, LockFile.parse(allocator, "lockfile_version = 4\n"));
+    const unnamed = version_incompatibility.take(allocator).?;
+    defer unnamed.deinit(allocator);
+    try std.testing.expect(unnamed.lockfile.generated_by == null);
 }

@@ -10,6 +10,7 @@
     "contract": { "const": "moonstone:lock:v1" },
     "storage_revision": { "$ref": "#/$defs/storageRevision" },
     "lockfile_version": { "const": 2 },
+    "generated_by": { "type": ["string", "null"], "description": "Moonstone version that last changed the lockfile; absent from Moonstone 0.11.7 and earlier." },
     "packages": { "type": "array", "items": { "$ref": "#/$defs/package" } },
     "profiles": { "type": "array", "items": { "$ref": "#/$defs/profile" } }
   },

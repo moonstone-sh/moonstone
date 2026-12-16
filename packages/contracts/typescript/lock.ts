@@ -37,6 +37,8 @@ export const lockExportSchema = v.strictObject({
   contract: v.literal(LOCK_EXPORT_CONTRACT),
   storage_revision: storageRevisionSchema,
   lockfile_version: v.literal(2),
+  // Moonstone version that last changed the lockfile; absent from Moonstone 0.11.7 and earlier.
+  generated_by: v.optional(v.nullable(v.string())),
   packages: v.array(lockedPackageSchema),
   profiles: v.array(lockProfileSchema),
 });
