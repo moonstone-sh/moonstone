@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const toml = @import("toml");
 const script_mod = @import("script.zig");
+const moonstone_version = @import("moonstone_version.zig");
 const external_input = @import("../materialization/external_input.zig");
 
 pub const Kind = enum {
@@ -1406,6 +1407,10 @@ pub const MoonstoneToml = struct {
         kind: Kind,
         description: ?[]const u8 = null,
         readme: ?[]const u8 = null,
+        /// `moonstone = ">=0.11"`: the Moonstone versions this project
+        /// supports, in the dependency constraint syntax. Checked before a
+        /// command uses the project (see `project.discovery`).
+        moonstone: ?[]const u8 = null,
     },
     runtime: struct {
         name: []const u8,
@@ -1745,6 +1750,10 @@ pub const MoonstoneToml = struct {
         if (package_version != .string) return error.InvalidPackageVersion;
         const package_kind = p_val.get("kind") orelse return error.MissingPackageKind;
         if (package_kind != .string) return error.InvalidPackageKind;
+        if (p_val.get("moonstone")) |requirement| {
+            if (requirement != .string) return error.InvalidMoonstoneRequirement;
+            try moonstone_version.validateRequirement(requirement.string);
+        }
         self.package = .{
             // `kind` is validated first (source order controls struct-literal
             // field evaluation order in Zig): if it's invalid, none of the
@@ -1755,6 +1764,7 @@ pub const MoonstoneToml = struct {
             .version = try allocator.dupe(u8, package_version.string),
             .description = if (p_val.get("description")) |d| try allocator.dupe(u8, d.string) else null,
             .readme = if (p_val.get("readme")) |r| try allocator.dupe(u8, r.string) else null,
+            .moonstone = if (p_val.get("moonstone")) |m| try allocator.dupe(u8, m.string) else null,
         };
         // From here on, every field of `self` holds either a valid default
         // or a successfully allocated value, so any later `return error...`
@@ -2044,6 +2054,7 @@ pub const MoonstoneToml = struct {
         allocator.free(self.package.version);
         if (self.package.description) |d| allocator.free(d);
         if (self.package.readme) |readme| allocator.free(readme);
+        if (self.package.moonstone) |requirement| allocator.free(requirement);
         allocator.free(self.runtime.name);
         allocator.free(self.runtime.version);
         allocator.free(self.runtime.abi);
@@ -2108,6 +2119,10 @@ pub const MoonstoneToml = struct {
         try writeTomlString(writer, self.package.version);
         try writer.print("\nkind = ", .{});
         try writeTomlString(writer, @tagName(self.package.kind));
+        if (self.package.moonstone) |requirement| {
+            try writer.print("\nmoonstone = ", .{});
+            try writeTomlString(writer, requirement);
+        }
         if (self.package.description) |d| {
             try writer.print("\ndescription = ", .{});
             try writeTomlString(writer, d);
@@ -3739,4 +3754,71 @@ test "MoonstoneToml round trips explicit shell scripts" {
     defer parsed.deinit(allocator);
     try std.testing.expect(parsed.findScript("pipeline").?.shell);
     try std.testing.expectEqualStrings("echo one && echo two", parsed.findScript("pipeline").?.command);
+}
+
+test "MoonstoneToml round-trips the required Moonstone version" {
+    const allocator = std.testing.allocator;
+    var manifest = try MoonstoneToml.parse(allocator,
+        \\manifest_version = 2
+        \\[package]
+        \\name = "needs-new-moon"
+        \\version = "0.1.0"
+        \\kind = "script"
+        \\moonstone = ">=0.11"
+        \\
+        \\[interpreter]
+        \\name = "lua"
+        \\version = "5.4"
+        \\
+    );
+    defer manifest.deinit(allocator);
+    try std.testing.expectEqualStrings(">=0.11", manifest.package.moonstone.?);
+
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    try manifest.serialize(allocator, &output.writer);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "kind = \"script\"\nmoonstone = \">=0.11\"\n") != null);
+
+    var reparsed = try MoonstoneToml.parse(allocator, output.written());
+    defer reparsed.deinit(allocator);
+    try std.testing.expectEqualStrings(">=0.11", reparsed.package.moonstone.?);
+}
+
+test "MoonstoneToml without a required Moonstone version writes none" {
+    const allocator = std.testing.allocator;
+    var manifest = try MoonstoneToml.parse(allocator,
+        \\manifest_version = 2
+        \\[package]
+        \\name = "any-moon"
+        \\version = "0.1.0"
+        \\kind = "script"
+        \\
+    );
+    defer manifest.deinit(allocator);
+    try std.testing.expect(manifest.package.moonstone == null);
+
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    try manifest.serialize(allocator, &output.writer);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "moonstone =") == null);
+}
+
+test "MoonstoneToml rejects a malformed required Moonstone version" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidMoonstoneRequirement, MoonstoneToml.parse(allocator,
+        \\[package]
+        \\name = "bad"
+        \\version = "0.1.0"
+        \\kind = "script"
+        \\moonstone = "newest"
+        \\
+    ));
+    try std.testing.expectError(error.InvalidMoonstoneRequirement, MoonstoneToml.parse(allocator,
+        \\[package]
+        \\name = "bad"
+        \\version = "0.1.0"
+        \\kind = "script"
+        \\moonstone = 11
+        \\
+    ));
 }

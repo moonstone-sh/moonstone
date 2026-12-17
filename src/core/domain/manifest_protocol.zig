@@ -22,6 +22,7 @@ fn writeManifest(manifest: *const manifest_mod.MoonstoneToml, writer: anytype) !
     try writeJsonField(writer, "kind", manifest.package.kind.as_string(), false);
     try writeOptionalJsonField(writer, "description", manifest.package.description, false);
     try writeOptionalJsonField(writer, "readme", manifest.package.readme, false);
+    try writeOptionalJsonField(writer, "moonstone", manifest.package.moonstone, false);
     try writer.writeAll("},\"runtime\":{");
     try writeJsonField(writer, "name", manifest.runtime.name, true);
     try writeJsonField(writer, "version", manifest.runtime.version, false);
@@ -132,6 +133,7 @@ test "manifest export uses a stable semantic envelope" {
         \\version = "0.1.0"
         \\kind = "script"
         \\readme = "REGISTRY_README.md"
+        \\moonstone = ">=0.11"
         \\
         \\[origin]
         \\kind = "git"
@@ -156,7 +158,7 @@ test "manifest export uses a stable semantic envelope" {
     const json = output.writer.buffer[0..output.writer.end];
     try std.testing.expect(std.mem.indexOf(u8, json, "\"contract\":\"moonstone:manifest:v1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"platform\":\"posix\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"readme\":\"REGISTRY_README.md\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"readme\":\"REGISTRY_README.md\",\"moonstone\":\">=0.11\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"origin\":{\"kind\":\"git\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"storage_revision\":\"b3:") != null);
 }

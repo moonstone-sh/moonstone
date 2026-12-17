@@ -1135,13 +1135,12 @@ pub const add_command = struct {
 
         // Write moonstone.lock
         if (!self.dry_run) {
-            var aw = std.Io.Writer.Allocating.init(allocator);
-            defer aw.deinit();
-            try lf.serialize(allocator, &aw.writer);
+            const lock_bytes = try moonstone.domain.lockfile.render(allocator, &lf, original_lock);
+            defer allocator.free(lock_bytes);
 
             var lock_file = try std.Io.Dir.cwd().createFileAtomic(io, lock_path, .{ .replace = true });
             defer lock_file.deinit(io);
-            try lock_file.file.writeStreamingAll(io, aw.written());
+            try lock_file.file.writeStreamingAll(io, lock_bytes);
             try lock_file.replace(io);
         }
 

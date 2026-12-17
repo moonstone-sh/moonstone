@@ -10,7 +10,9 @@ pub fn writeExport(allocator: std.mem.Allocator, lock: *const lockfile.LockFile,
     try json(writer, export_contract);
     try writer.writeAll(",\"storage_revision\":");
     try json(writer, revision);
-    try writer.print(",\"lockfile_version\":{d},\"realizations\":[", .{lock.version});
+    try writer.print(",\"lockfile_version\":{d},\"generated_by\":", .{lock.version});
+    if (lock.generated_by) |version| try json(writer, version) else try writer.writeAll("null");
+    try writer.writeAll(",\"realizations\":[");
     for (lock.packages.items, 0..) |entry, index| {
         if (index > 0) try writer.writeAll(",");
         try writer.writeAll("{\"realization_hash\":");
@@ -66,4 +68,16 @@ pub fn storageRevision(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 
 fn json(writer: anytype, value: []const u8) !void {
     try std.json.Stringify.value(value, .{}, writer);
+}
+
+test "lock export names the Moonstone that wrote the lockfile" {
+    const allocator = std.testing.allocator;
+    var lock = lockfile.LockFile.init(allocator);
+    defer lock.deinit();
+    lock.generated_by = try allocator.dupe(u8, "0.11.7");
+
+    var output = std.Io.Writer.Allocating.init(allocator);
+    defer output.deinit();
+    try writeExport(allocator, &lock, "lockfile_version = 3\ngenerated_by = \"0.11.7\"\n", &output.writer);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"lockfile_version\":3,\"generated_by\":\"0.11.7\",\"realizations\":[]") != null);
 }
