@@ -54,14 +54,27 @@ PY
 "$MOON" add --global luajit@2.1.0-beta3 --registry "file://$WORK/registry" >/dev/null
 cd "$WORK/project"
 "$MOON" init . --name runtime-contract --interpreter lua@5.4.123 --no-sync --no-git >/dev/null
-"$MOON" set luajit@2.1.0-beta3 --no-sync --json > "$WORK/set.jsonl"
+short_help=$("$MOON" --help)
+full_help=$("$MOON" --help all)
+[[ "$short_help" == "$("$MOON")" ]]
+[[ "$(grep -c '^  moon ' <<<"$short_help")" == 7 ]]
+for command in sync run init add remove use exec; do
+    grep -Eq "^  moon $command " <<<"$short_help"
+    grep -Eq "^  $command " <<<"$full_help"
+done
+grep -q '^  manifest ' <<<"$full_help"
+if grep -q '^  set ' <<<"$full_help"; then exit 1; fi
+"$MOON" set lua@5.4.123 --no-sync --json > "$WORK/legacy.jsonl"
+grep -q '"command":"set"' "$WORK/legacy.jsonl"
+"$MOON" use luajit@2.1.0-beta3 --no-sync --json > "$WORK/use.jsonl"
+grep -q '"command":"use"' "$WORK/use.jsonl"
 grep -q 'name = "luajit"' moonstone.toml
 grep -q 'abi = "5.1"' moonstone.toml
 if "$MOON" remove luajit --no-sync > "$WORK/primary-remove.log" 2>&1; then
     echo 'Project removal silently replaced the primary runtime' >&2; exit 1
 fi
-grep -q 'moon set' "$WORK/primary-remove.log"
-"$MOON" set --global luajit@2.1.0-beta3 --json > "$WORK/global.jsonl"
+grep -q 'moon use' "$WORK/primary-remove.log"
+"$MOON" use --global luajit@2.1.0-beta3 --json > "$WORK/global.jsonl"
 # The shared TOML editor creates the config even in a fresh home.
 "$MOON" config show > "$WORK/config-paths"
 config_file=$(sed -n 's/^ *Config File: *//p' "$WORK/config-paths")
@@ -70,7 +83,7 @@ if "$MOON" remove --global luajit@2.1.0-beta3 --json > "$WORK/blocked.jsonl"; th
     echo 'Removed a globally selected runtime' >&2; exit 1
 fi
 grep -q 'InterpreterStillReferenced' "$WORK/blocked.jsonl"
-"$MOON" set --global lua@5.4.123 >/dev/null
+"$MOON" use --global lua@5.4.123 >/dev/null
 "$MOON" sync > "$WORK/sync.log" 2>&1 || { cat "$WORK/sync.log"; exit 1; }
 if "$MOON" remove --global luajit@2.1.0-beta3 --json > "$WORK/project-blocked.jsonl"; then
     echo 'Removed a project-referenced runtime' >&2; exit 1
@@ -81,7 +94,7 @@ protected_hash=$(sed -n 's/^artifact_hash = "\(.*\)"/\1/p' moonstone.lock | head
 if grep -Fq "Would GC: $protected_hash" "$WORK/prune.log"; then
     echo 'Prune ignored the registered project lock' >&2; exit 1
 fi
-"$MOON" set lua@5.4.123 >/dev/null
+"$MOON" use lua@5.4.123 >/dev/null
 # Retained lock profiles still own their runtimes after switching the active one.
 if "$MOON" remove --global luajit@2.1.0-beta3 --json > "$WORK/profile-blocked.jsonl"; then
     echo 'Removed a runtime retained by a lock profile' >&2; exit 1

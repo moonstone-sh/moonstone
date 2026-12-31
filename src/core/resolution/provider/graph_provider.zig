@@ -240,12 +240,15 @@ pub const RegistryProvider = struct {
                     // Flesh out remote_desc if missing
                     if (art.location == .remote and art.origin == .moonstone_registry and art.remote_desc == null) {
                         const r = art.origin.moonstone_registry;
+                        if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(r.url)) return error.OfflineMode;
                         var client = registry.RegistryClient.init(self.allocator, self.io, r.url, r.token, self.env);
                         defer client.deinit();
                         var desc = try client.fetch_descriptor(r.descriptor_path);
+                        defer desc.deinit(self.allocator);
                         const arena = self.arena.allocator();
                         const selected_artifact_idx = selectArtifactForRuntime(desc, self.options) orelse return null;
                         const selected_artifact = desc.artifact[selected_artifact_idx];
+                        if (self.options.offline) try moonstone_registry_resolver.checkOfflineBlobs(desc, selected_artifact);
                         art.artifact_idx = selected_artifact_idx;
                         art.origin.moonstone_registry.artifact_idx = selected_artifact_idx;
                         art.artifact_hash = try arena.dupe(u8, selected_artifact.hash);
@@ -254,7 +257,6 @@ pub const RegistryProvider = struct {
                         art.runtime = try arena.dupe(u8, selected_artifact.runtime);
                         art.runtime_artifact_hash = try arena.dupe(u8, selected_artifact.runtime_artifact_hash);
                         art.remote_desc = try desc.clone(arena);
-                        desc.deinit(self.allocator);
                     }
                     if (request.artifact_hash) |expected_hash| {
                         if (!std.mem.eql(u8, art.artifact_hash, expected_hash)) continue;
@@ -367,11 +369,12 @@ pub const RegistryProvider = struct {
         }
 
         // 4. Check remote registries as fallback for transitive dependencies
-        if (!self.options.offline and (resolver_str == null or std.mem.eql(u8, resolver_str.?, "moonstone"))) {
+        if (resolver_str == null or std.mem.eql(u8, resolver_str.?, "moonstone")) {
             const exact_version_constraint = try std.fmt.allocPrint(self.allocator, "={s}", .{request.version});
             defer self.allocator.free(exact_version_constraint);
             for (self.registries) |reg| {
                 if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
+                if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(reg.url)) continue;
                 if (requested_registry) |identity| {
                     if (!std.mem.eql(u8, reg.name, identity)) continue;
                 }
@@ -744,9 +747,10 @@ pub const RegistryProvider = struct {
         }
 
         // 4. Check remote registries
-        if (!self.options.offline and (res_constraint == null or res_constraint.? == .moonstone)) {
+        if (res_constraint == null or res_constraint.? == .moonstone) {
             for (self.registries) |reg| {
                 if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
+                if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(reg.url)) continue;
                 if (reg_constraint) |rc| if (!std.mem.eql(u8, reg.name, rc)) continue;
 
                 var client = registry.RegistryClient.init(self.allocator, self.io, reg.url, reg.token, self.env);
@@ -955,11 +959,14 @@ pub const RegistryProvider = struct {
             if (compareResolverVersion(version, v, art_is_rocks) == 0 or (art_is_rocks and !version.revision and version.compareLuaRocksUpstream(v) == 0)) {
                 if (art.origin == .moonstone_registry and art.remote_desc == null) {
                     const r = art.origin.moonstone_registry;
+                    if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(r.url)) return error.OfflineMode;
                     var client = registry.RegistryClient.init(self.allocator, self.io, r.url, r.token, self.env);
                     defer client.deinit();
                     var desc = try client.fetch_descriptor(r.descriptor_path);
+                    defer desc.deinit(self.allocator);
                     const selected_artifact_idx = selectArtifactForRuntime(desc, self.options) orelse continue;
                     const selected_artifact = desc.artifact[selected_artifact_idx];
+                    if (self.options.offline) try moonstone_registry_resolver.checkOfflineBlobs(desc, selected_artifact);
                     art.artifact_idx = selected_artifact_idx;
                     art.origin.moonstone_registry.artifact_idx = selected_artifact_idx;
                     art.artifact_hash = try arena.dupe(u8, selected_artifact.hash);
@@ -968,7 +975,6 @@ pub const RegistryProvider = struct {
                     art.runtime = try arena.dupe(u8, selected_artifact.runtime);
                     art.runtime_artifact_hash = try arena.dupe(u8, selected_artifact.runtime_artifact_hash);
                     art.remote_desc = try desc.clone(arena);
-                    desc.deinit(self.allocator);
                 }
                 artifact = art.*;
                 break;

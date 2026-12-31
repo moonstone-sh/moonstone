@@ -154,7 +154,7 @@ pub const remove_command = struct {
             const parsed = try moonstone.domain.package_spec.parsePackageSpec(allocator, spec);
             defer parsed.deinit(allocator);
             if (std.mem.eql(u8, moonstone.domain.package_spec.canonicalOfficialRuntime(parsed.name), moonstone.domain.package_spec.canonicalOfficialRuntime(mt.runtimeName()))) {
-                ctx.error_detail = .{ .message = .{ .msg = "This is the selected project runtime. Use `moon set RUNTIME@VERSION` to select its replacement; removal never chooses a fallback." } };
+                ctx.error_detail = .{ .message = .{ .msg = "This is the selected project runtime. Use `moon use RUNTIME@VERSION` to select its replacement; removal never chooses a fallback." } };
                 return error.RuntimeStillSelected;
             }
         };

@@ -80,9 +80,8 @@ pub const Coordinator = struct {
         options: options_mod.ResolveOptions,
         environ_map: *std.process.Environ.Map,
     ) !candidate_mod.Candidate {
-        if (options.offline) return error.OfflineMode;
-
         for (registries) |reg| {
+            if (options.offline and !moonstone_resolver.offlineRegistry(reg.url)) continue;
             if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
             const res = moonstone_resolver.resolve_remote(self.allocator, self.io, pkg_name, constraint, reg.url, reg.token, options, environ_map) catch |err| {
                 if (err == error.PackageNotFound) continue;
@@ -117,6 +116,7 @@ pub const Coordinator = struct {
             };
         }
 
+        if (options.offline) return error.OfflineMode;
         return error.PackageNotFound;
     }
 

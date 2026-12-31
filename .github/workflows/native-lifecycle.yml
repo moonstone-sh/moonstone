@@ -83,7 +83,9 @@ jobs:
         run: |
           export PATH="$PWD/zig-out/bin:$PATH"
           bash tests/e2e/commands/deferred_dependencies.sh
-          moon init "$RUNNER_TEMP/jit" --name jit --no-git --interpreter luajit@2.1
+          # Seed LuaJIT in the same store before the offline interpreter switch.
+          moon init "$RUNNER_TEMP/jit" --name jit --no-git --no-sync --interpreter luajit@2.1
+          moon -C "$RUNNER_TEMP/jit" sync
           bash tests/e2e/commands/sync_check_projection.sh
       - uses: actions/upload-artifact@v4
         with:

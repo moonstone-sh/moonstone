@@ -320,7 +320,7 @@ pub const add_command = struct {
             }).run(ctx);
         }
         if (self.runtime or self.target != null or self.registry != null) {
-            ctx.error_detail = .{ .message = .{ .msg = "Runtime installation options require `moon add --global [--runtime] PACKAGE@VERSION`. Use `moon set` to select the project runtime." } };
+            ctx.error_detail = .{ .message = .{ .msg = "Runtime installation options require `moon add --global [--runtime] PACKAGE@VERSION`. Use `moon use` to select the project runtime." } };
             return error.InvalidArgument;
         }
         if (self.json and self.progress_arg != null) return error.InvalidOutputMode;
@@ -409,7 +409,7 @@ pub const add_command = struct {
         defer mt.deinit(allocator);
 
         if (mt.runtimeName().len == 0) {
-            ctx.error_detail = .{ .message = .{ .msg = "moonstone.toml is missing [interpreter]. Run `moon set lua@5.4` or `moon set luajit@2.1` to select one." } };
+            ctx.error_detail = .{ .message = .{ .msg = "moonstone.toml is missing [interpreter]. Run `moon use lua@5.4` or `moon use luajit@2.1` to select one." } };
             return error.MissingRuntime;
         }
 
@@ -514,7 +514,7 @@ pub const add_command = struct {
             .build_env = build_env,
         }, env) catch |err| {
             if (err == error.NoCompatibleCandidateFound or err == error.PackageNotFound or err == error.FileNotFound) {
-                ctx.error_detail = .{ .message = .{ .msg = "Moonstone requires an active Lua runtime for this command.\nPlease run `moon set lua@5.4` or `moon set luajit@2.1` to select one." } };
+                ctx.error_detail = .{ .message = .{ .msg = "Moonstone requires an active Lua runtime for this command.\nPlease run `moon use lua@5.4` or `moon use luajit@2.1` to select one." } };
                 return error.MissingRuntime;
             }
             return err;

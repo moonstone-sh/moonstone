@@ -353,6 +353,36 @@ fn buildMissingDashDashSuggestion(
 }
 
 pub fn dispatch(root: CommandNode, args: []const []const u8, ctx: *Context) anyerror!void {
+    if (std.mem.eql(u8, root.name, "moon")) {
+        if (args.len == 0 or (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")))) {
+            try ctx.stdout.writeAll(
+                \\Moonstone · Lua project environments
+                \\
+                \\Run a checkout
+                \\  moon sync --locked       Restore the environment from moonstone.lock
+                \\  moon run src/main.lua    Run a Lua file relative to the project root
+                \\
+                \\Change a project
+                \\  moon init demo           Create a project in demo/
+                \\  moon add <package>       Add a dependency
+                \\  moon remove <package>    Remove a dependency
+                \\  moon use lua@5.4         Save the project interpreter and sync
+                \\
+                \\Launch a tool
+                \\  moon exec -- <tool>      Run a command in the project environment
+                \\
+                \\Use -C <path> to select a directory, or moon <command> --help for details.
+                \\Run moon --help all for diagnostics, automation and administration.
+                \\
+            );
+            return;
+        }
+        // Keep the old event identity for 0.12 clients during migration.
+        if (std.mem.eql(u8, args[0], "set")) {
+            const legacy = CommandNode.from(@import("commands/interpreter_set.zig").LegacySetCommand);
+            return legacy.run_fn.?(args[1..], ctx);
+        }
+    }
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         try root.help_fn(&root, ctx.stdout);
         return;

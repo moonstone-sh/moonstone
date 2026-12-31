@@ -1,7 +1,9 @@
 # Which commands earn their place in v1?
 
-Proposal for review. The [current command guide](../CLI_WORKFLOWS.md) describes
-the shipped spellings. No proposed rename is an alias today.
+Decision for the 0.13 candidate. The [command guide](../CLI_WORKFLOWS.md)
+covers the seven everyday commands. The earlier comparison below records
+the alternatives. Runtime selection is now `moon use`, with `moon set`
+accepted for migration. Other proposed changes remain under review.
 
 A new user should be able to finish a checkout with two verbs. Sync restores
 the environment. Run executes one Lua file. If an action changes the manifest,
@@ -18,7 +20,7 @@ machine contracts and administration are accounted for below.
 | Restore a trusted checkout | sync, run | sync, run | sync, run | sync, run |
 | Start a project | author TOML | init | init | init |
 | Add or remove a package | edit TOML | edit TOML | add, remove | add, remove |
-| Switch interpreter | edit TOML | edit TOML | edit TOML | set |
+| Switch interpreter | edit TOML | edit TOML | edit TOML | use |
 | Launch Ballad or LÖVE | requires another launcher | exec | exec | exec |
 | Run project checks | run a Lua file | same | same | same |
 
@@ -45,7 +47,7 @@ Change a project
   moon init demo             Create a project
   moon add <package>         Declare a dependency
   moon remove <package>      Remove a dependency
-  moon set lua@5.4           Select the project interpreter
+  moon use lua@5.4           Select the project interpreter
 
 Run an installed tool
   moon exec -- ballad play partiture.lua
@@ -87,7 +89,7 @@ against a concurrent writer during commit without a separate race test.
 | Today | Recommendation | Observable behavior |
 | --- | --- | --- |
 | `init`, `add`, `remove` | Keep | Create a project or change declared dependencies. Show global operations in advanced help. |
-| `set lua@5.4` | Consider `use lua@5.4` | Select and persist the interpreter in this project. Help must say this writes the manifest and normally syncs. Keep `--global` explicit. |
+| `set lua@5.4` | Adopted `use lua@5.4` | Select and persist the interpreter in this project. Help must say this writes the manifest and normally syncs. Keep `--global` explicit. |
 | `sync` | Keep | Restore the project. `--locked` refuses resolution changes. `--check` inspects. |
 | `run path.lua` | Keep | Execute a Lua file relative to the selected project. Keep `--list` for file discovery. |
 | `exec -- tool` | Keep | Run a tool with the projected environment. Preserve the argument boundary. |

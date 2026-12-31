@@ -70,10 +70,10 @@ moon sync --offline
 
 # After both profiles exist, selecting the other without syncing must still
 # fail even though its runtime is in the store and the current links work.
-moon set luajit@2.1 --no-sync
+moon use luajit@2.1 --no-sync
 moon sync --offline
 moon sync --check --offline
-moon set lua@5.4 --no-sync
+moon use lua@5.4 --no-sync
 expect_stale
 moon sync --offline
 moon sync --check --offline

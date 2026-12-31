@@ -72,7 +72,7 @@ pub const InterpreterRemoveCommand = struct {
         const global_reference = try isGlobalDefault(ctx, interpreter_name, version);
         const project_references = try countProjectReferences(allocator, io, paths.projects, interpreter_name, version, matches.items[0].hash);
         if (global_reference or project_references > 0) {
-            ctx.error_detail = .{ .message = .{ .msg = "Runtime is still referenced by a project or the global selection. Select a replacement with `moon set` and sync dependent projects before removing it." } };
+            ctx.error_detail = .{ .message = .{ .msg = "Runtime is still referenced by a project or the global selection. Select a replacement with `moon use` and sync dependent projects before removing it." } };
             if (self.json) return error.InterpreterStillReferenced;
             if (global_reference) try ctx.stdout.print("Cannot remove {s}: unset the current global interpreter first.\n", .{spec});
             if (project_references > 0) try ctx.stdout.print("Cannot remove {s}: {d} registered project(s) rely on it.\n", .{ spec, project_references });

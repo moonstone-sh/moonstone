@@ -121,6 +121,7 @@ def main():
             # A nested sync must not close or restart the parent event stream.
             events("init", "dep", "--kind", "lib", "--no-git", "--no-sync")
             scope = ("-C", moved.name)
+            events(*scope, "use", "lua@5.4")
             events(*scope, "set", "lua@5.4")
             events(*scope, "add", "path:../dep")
             events(*scope, "remove", "dep")

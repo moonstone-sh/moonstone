@@ -6,7 +6,18 @@ runtime-aware project environments backed by a content-addressed store.
 
 ## Quick start
 
-Create a project, add packages, and synchronize its environment:
+For a trusted checkout with a committed lock, use the entry point from
+the project's README.
+
+```bash
+moon sync --locked
+moon run src/main.lua
+```
+
+`moon --help` shows the seven everyday commands. Use `moon --help all`
+for diagnostics, automation and administration.
+
+To start a new project and add dependencies, run these in an empty directory.
 
 ```bash
 moon init . --name my-app --kind script --interpreter lua@5.4
@@ -33,7 +44,7 @@ Install runtimes separately from choosing the active one:
 
 ```bash
 moon add --global luajit@2.1
-moon set luajit@2.1
+moon use luajit@2.1
 moon store list --interpreters
 moon env
 ```

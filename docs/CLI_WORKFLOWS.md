@@ -1,5 +1,13 @@
 # Choosing the right command
 
+In a trusted checkout, run `moon sync --locked` and then `moon run src/main.lua`
+with the entry point from the project README. Use `moon --help` for the seven
+everyday commands and `moon --help all` for the full list.
+
+When upgrading from 0.12, replace `moon set` with `moon use`. The old spelling
+still works during migration and keeps its JSON command identity.
+`moon config set` remains unchanged.
+
 Use the [typed Lua API](LUA_API.md) to run tools, sync child projects and inspect locks from Lua.
 
 Moonstone provides three related execution interfaces:
@@ -70,8 +78,8 @@ trailing colon. Use `registry NAME: doctor` for health information.
 ```sh
 moon add --global lua@5.4
 moon add --global luajit@2.1
-moon set lua@5.4
-moon set --global luajit@2.1
+moon use lua@5.4
+moon use --global luajit@2.1
 moon store list --interpreters
 moon env
 moon store path moonstone/lua@5.4.9
@@ -84,8 +92,8 @@ global tools project. Install one runtime at a time; runtime installation reject
 project dependency-role options. `--target`, `--registry`, `--offline`,
 `--prefer-local`, `--dry-run`, and `--json` apply to runtime installation.
 
-`set` selects the project runtime and syncs; `--no-sync` only saves the choice.
-`set --global` selects the fallback runtime and creates its configuration when
+`use` selects the project runtime and syncs; `--no-sync` only saves the choice.
+`use --global` selects the fallback runtime and creates its configuration when
 needed. It does not override project manifests. Runtime inspection uses `env`,
 `store list --interpreters`, and `store path`; there is no `interpreter` group.
 
@@ -96,7 +104,7 @@ portable receipts under the shared projects directory. Retained lock profiles
 continue to protect their runtimes. Projects created before this change need a
 sync to register them; moved projects need a sync at their new path.
 
-Project dependency removal never chooses a replacement runtime. Use `set`
+Project dependency removal never chooses a replacement runtime. Use `use`
 explicitly. Global runtime removal has no force option that bypasses references.
 
 ## Workspace selection

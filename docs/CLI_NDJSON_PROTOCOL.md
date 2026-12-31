@@ -542,9 +542,11 @@ registered dependency with `moon add link:my-lib`.
 | `STATUS` | `scaffold` | `written` | `{ "scaffold": { "files_created": ["moonstone.toml", "build.zig.zon", ".gitignore"] } }` |
 | `RESULT` | `init` | `ok` | `{ "directory": "my-project", "installed": true }` |
 
-### 7.9 `moon set`
+### 7.9 `moon use`
 
-The `set` stream starts with the requested spec and scope. Project selection
+During migration, `moon set` retains the legacy `set` event identity. New clients should invoke `moon use` and expect `use`.
+
+The `use` stream starts with the requested spec and scope. Project selection
 writes runtime metadata, then emits any nested `sync` stream. Its successful
 terminal `RESULT` is emitted after synchronization succeeds, with `version` and
 `env_regenerated`. Global selection reports the resolved `version` and `global`.
@@ -651,7 +653,7 @@ A compliant wrapper should accept **any** of the above. `terminator: true` is th
 | `moon add` | ✅ Full | Uses standard envelopes for resolution and materialization. |
 | `moon sync` | ✅ Full | Supports concurrent materialization progress events. |
 | `moon doctor` | ✅ Full | Uses standard envelopes for each health check result. |
-| `moon set` | ✅ Full | Emits START and RESULT envelopes. |
+| `moon use` | ✅ Full | Emits START and RESULT envelopes. |
 | `moon list` | ✅ Full | Emits START, STATUS (entries), and RESULT summary. |
 | `moon init` | ✅ Full | Emits START and RESULT envelopes. |
 | `moon run --list` | Discovery | With `--json`, emits START and a terminal RESULT containing `data.scripts`. Lua files own their output and exit status. |
