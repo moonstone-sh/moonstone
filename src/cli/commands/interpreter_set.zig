@@ -94,8 +94,7 @@ pub const InterpreterSetCommand = struct {
         const io = ctx.io;
         const stdout = ctx.stdout;
 
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
+        const emitter = if (self.json) ctx.events(name) else null;
 
         if (self.positionals.len != 1) {
             ctx.error_detail = .{ .message = .{ .msg = "interpreter spec required (e.g. lua@5.4)" } };

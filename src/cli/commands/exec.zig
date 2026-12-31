@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const moonstone = @import("moonstone");
-const ndjson = @import("ndjson.zig");
 const router = @import("../router.zig");
 const toml = @import("toml");
 
@@ -31,8 +30,7 @@ test "isBareBinName accepts tool names and rejects paths" {
 /// most binaries have neither, some have one, and a same-runtime tool with its
 /// own transitive `role=runtime` closure can have both bin-runtime (absent)
 /// and bin-deps (present) at once. `project_root` is the directory holding
-/// `.moonstone` ("." for the current directory). `moon run` applies the same
-/// scopes to a plain script's command.
+/// `.moonstone` ("." for the current directory).
 pub fn applyBinScopeEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -249,7 +247,6 @@ pub const ExecCommand = struct {
     positionals: []const []const u8 = &.{},
     prod: bool = false,
     dev: bool = false,
-    interpreter: ?[]const u8 = null,
     json: bool = false,
     global: bool = false,
 
@@ -269,7 +266,6 @@ pub const ExecCommand = struct {
             \\Options:
             \\  --prod           Exclude development dependencies
             \\  --dev            Include development dependencies (default)
-            \\  --interpreter <i> Override interpreter
             \\  --json           Output results as JSON
             \\  --global         Run command from the global tools environment
             \\
@@ -282,8 +278,7 @@ pub const ExecCommand = struct {
         const stdout = ctx.stdout;
         const env = ctx.env;
 
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
+        const emitter = if (self.json) ctx.events(name) else null;
 
         if (self.positionals.len == 0) {
             if (emitter) |e| {
@@ -377,7 +372,7 @@ pub const ExecCommand = struct {
                 argv[0] = try allocator.dupe(u8, bin_exec);
             } else {
                 if (ctx.error_detail) |*old| old.deinit(ctx.allocator);
-                ctx.error_detail = .{ .message = .{ .msg = try std.fmt.allocPrint(allocator, "'{s}' is a development-only binary. Use 'moon exec --dev {s}' to run it.", .{ self.positionals[0], self.positionals[0] }) } };
+                ctx.error_detail = .{ .message = .{ .msg = try std.fmt.allocPrint(allocator, "'{s}' is a development-only binary. Use 'moon exec --dev -- {s}' to run it.", .{ self.positionals[0], self.positionals[0] }) } };
                 return error.DevOnlyBinary;
             }
         } else {

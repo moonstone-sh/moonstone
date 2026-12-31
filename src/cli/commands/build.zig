@@ -62,6 +62,7 @@ pub const BuildCommand = struct {
             parsed.package.name,
             root.path,
             if (std.mem.eql(u8, target, host)) null else target,
+            ctx.env,
         );
         defer built.deinit(allocator);
 

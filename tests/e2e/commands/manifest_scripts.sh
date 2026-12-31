@@ -25,6 +25,7 @@ abi = "5.4"
 [scripts]
 # This comment belongs to alpha.
 alpha = "printf alpha"
+beta = "printf beta"
 zeta = "printf zeta"
 TOML
 
@@ -34,7 +35,7 @@ cd "${WORKDIR}"
 "${MOON_BIN}" manifest script list --json | grep -Fq '"name":"alpha"'
 "${MOON_BIN}" manifest script get alpha --json | grep -Fq '"command":"printf alpha"'
 
-"${MOON_BIN}" manifest script set beta --command "printf beta"
+if "$MOON_BIN" manifest script set new --command "printf new"; then exit 1; fi
 grep -Fq '# This comment belongs to alpha.' moonstone.toml
 script_names="$(awk -F ' = ' '
   /^\[scripts\]$/ { in_scripts = 1; next }
@@ -52,7 +53,7 @@ test "${apply_status}" -ne 0
 grep -Fq 'ManifestApplyRequiresForce' /tmp/moonstone-manifest-apply-requires-force.out
 
 revision="$("${MOON_BIN}" manifest export --json | sed -n 's/.*"storage_revision":"\([^"]*\)".*/\1/p')"
-printf '%s' "{\"contract\":\"moonstone:manifest-edit:v1\",\"expected_revision\":\"${revision}\",\"operations\":[{\"kind\":\"set_script\",\"name\":\"gamma\",\"command\":\"printf gamma\"}]}" |
+printf '%s' "{\"contract\":\"moonstone:manifest-edit:v1\",\"expected_revision\":\"${revision}\",\"operations\":[{\"kind\":\"remove_script\",\"name\":\"zeta\"}]}" |
   "${MOON_BIN}" manifest apply --json --force | grep -Fq '"storage_mode":"source_preserving"'
 
 "${MOON_BIN}" manifest script remove beta

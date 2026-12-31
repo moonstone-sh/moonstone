@@ -1,15 +1,9 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const moonstone = @import("moonstone");
 const MoonstoneToml = moonstone.domain.manifest.MoonstoneToml;
 const Kind = moonstone.domain.manifest.Kind;
-const ndjson = @import("ndjson.zig");
 const router = @import("../router.zig");
 const command_mod = @import("command.zig");
-
-fn setScript(pkg: *MoonstoneToml, allocator: std.mem.Allocator, name: []const u8, command: []const u8) !void {
-    try pkg.setScript(allocator, name, command);
-}
 
 pub const init_command = struct {
     pub const command_name = "init";
@@ -150,8 +144,7 @@ pub const init_command = struct {
         const stdout = ctx.stdout;
         _ = ctx.env;
 
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, command_name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
+        const emitter = if (self.json) ctx.events(command_name) else null;
 
         if (emitter) |e| {
             try e.emit(io, .START, command_name, "begin", .{ .path = if (self.positionals.len > 0) self.positionals[0] else "." });
@@ -505,31 +498,10 @@ pub const init_command = struct {
             .url = try allocator.dupe(u8, "https://registry.moonstone.sh/registry/v0"),
         });
 
-        if (std.mem.eql(u8, template, "script")) {
-            try setScript(&pkg, allocator, "dev", "lua ./src/main.lua");
-        } else if (std.mem.eql(u8, template, "lua-zig")) {
-            const dev_command = if (builtin.os.tag == .windows) "zig build install-zig && lua ./src/main.lua %*" else "zig build install-zig && lua ./src/main.lua \"$@\"";
-            try setScript(&pkg, allocator, "dev", dev_command);
-            pkg.scripts.items[pkg.scripts.items.len - 1].shell = true;
-            try setScript(&pkg, allocator, "build", "zig build install-zig");
-            try setScript(&pkg, allocator, "run", "lua ./src/main.lua");
-            try setScript(&pkg, allocator, "test", "zig build");
-        } else if (std.mem.eql(u8, template, "love")) {
+        if (std.mem.eql(u8, template, "love")) {
             try pkg.add_dependency(allocator, "moonstone/love", "11.5", .runtime, false);
-            try setScript(&pkg, allocator, "dev", "love .");
-            try setScript(&pkg, allocator, "export", "moon exec ballad -- play partiture.lua");
         } else if (std.mem.eql(u8, template, "nvim")) {
-            const module_name = try moduleNameFromProjectName(allocator, final_name);
-            defer allocator.free(module_name);
             try pkg.add_dependency(allocator, "moonstone/ballad", "^0.3.5", .tool, false);
-            const smoke_command = try std.fmt.allocPrint(allocator, "lua require(\"{s}\").setup({{}})", .{module_name});
-            defer allocator.free(smoke_command);
-            try setScript(&pkg, allocator, "export", "moon exec ballad -- play partiture.lua");
-            const smoke_posix = try std.fmt.allocPrint(allocator, "nvim --headless -u tests/minimal_init.lua -c '{s}' -c qa", .{smoke_command});
-            defer allocator.free(smoke_posix);
-            const smoke_windows = try std.fmt.allocPrint(allocator, "nvim --headless -u tests/minimal_init.lua -c '{s}' -c qa", .{smoke_command});
-            defer allocator.free(smoke_windows);
-            try setScript(&pkg, allocator, "smoke", smoke_posix);
         }
 
         const toml_path = "moonstone.toml";

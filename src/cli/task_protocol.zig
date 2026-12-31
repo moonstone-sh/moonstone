@@ -15,10 +15,6 @@ pub fn canonicalPackageName(name: []const u8) []const u8 {
     return name;
 }
 
-pub fn formatOrbitSyncId(buffer: []u8, orbit_name: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "orbit-sync:{s}", .{orbit_name});
-}
-
 /// Formats the stable identity used by interactive progress and NDJSON task
 /// events. A task is scoped to a concrete target and resolver because the same
 /// package version may be realized independently for multiple profiles.
@@ -44,10 +40,17 @@ pub fn formatId(
 /// one surface should normally be configured: NDJSON, the interactive queue,
 /// or durable plain text.
 pub const Reporter = struct {
+    cancellation: ?*const std.atomic.Value(bool) = null,
+
     emitter: ?*ndjson.Emitter = null,
     wctx: ?*progress_runtime.WorkerContext = null,
     plain_writer: ?*std.Io.Writer = null,
     plain_mutex: ?*std.Io.Mutex = null,
+
+    pub fn isCancelled(self: Reporter) bool {
+        if (self.cancellation) |flag| return flag.load(.acquire);
+        return if (self.wctx) |worker| worker.isCancelled() else false;
+    }
 
     /// Interactive-only inventory. Plain and NDJSON retain their established
     /// task-event contracts; the rich package model belongs solely to the TTY
@@ -120,20 +123,14 @@ test "task identities scope identical packages to target and resolver" {
     try std.testing.expect(!std.mem.eql(u8, linux, registry));
 }
 
-test "orbit sync task identities are project scoped" {
-    var buffer: [128]u8 = undefined;
-    const task_id = try formatOrbitSyncId(&buffer, "api");
-    try std.testing.expectEqualStrings("orbit-sync:api", task_id);
-}
-
 test "plain reporter emits durable task transitions" {
     var buffer: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const reporter = Reporter{ .plain_writer = &writer };
 
-    reporter.report(std.testing.io, "orbit-sync:api", 1, "running", "api", .{});
+    reporter.report(std.testing.io, "sync:api", 1, "running", "api", .{});
     try std.testing.expectEqualStrings(
-        "  running orbit-sync:api: api\n",
+        "  running sync:api: api\n",
         writer.buffer[0..writer.end],
     );
 }

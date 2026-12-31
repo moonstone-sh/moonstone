@@ -16,7 +16,6 @@ pub const manifest = struct {
     pub const script = struct {
         pub const list = @import("manifest_script.zig").ListCommand;
         pub const get = @import("manifest_script.zig").GetCommand;
-        pub const set = @import("manifest_script.zig").SetCommand;
         pub const remove = @import("manifest_script.zig").RemoveCommand;
     };
 };
@@ -193,9 +192,6 @@ pub const CliErrorDetail = union(enum) {
     script_not_found: struct {
         name: []const u8,
     },
-    orbit_not_found: struct {
-        orbit: []const u8,
-    },
     missing_dashdash: struct {
         command: []const u8,
         /// A corrected invocation built from the actual argv, with '--'
@@ -232,7 +228,6 @@ pub const CliErrorDetail = union(enum) {
             },
             .external_dependency_paths => |paths| paths.deinit(allocator),
             .script_not_found => |snf| allocator.free(snf.name),
-            .orbit_not_found => |onf| allocator.free(onf.orbit),
             .missing_dashdash => |md| {
                 allocator.free(md.command);
                 allocator.free(md.suggestion);
@@ -248,6 +243,8 @@ pub const CommonError = error{
 
 fn manifestErrorDetail(err: anyerror) ?[]const u8 {
     return switch (err) {
+        error.LegacyOrbitManifest => "Orbits have been retired. Replace local member dependencies with explicit path: dependencies, remove [[orbits.member]] from moonstone.toml and use moon -C <directory> for each project.",
+        error.LegacyOrbitLock => "This lock profile uses retired workspace sources. Declare explicit path: dependencies, then run moon sync --update for this target and review the lock changes.",
         error.MissingPackageSection => "moonstone.toml is missing the required [package] section.",
         error.InvalidPackageSection => "moonstone.toml [package] must be a TOML table.",
         error.MissingPackageName => "moonstone.toml [package] is missing name.",
@@ -269,7 +266,9 @@ fn manifestErrorDetail(err: anyerror) ?[]const u8 {
 
 fn recoveryHint(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.ScriptNotFound => "List the project entrypoints with `moon manifest script list`, then run one with `moon run <name>`.",
+        error.HttpIdleTimeout => "Check the registry connection or increase MOONSTONE_HTTP_TIMEOUT_MS before retrying.",
+        error.BuildIdleTimeout => "Check the build command for a blocked prompt or increase MOONSTONE_BUILD_IDLE_TIMEOUT_MS for a quiet build.",
+        error.ScriptNotFound => "Inspect legacy entries with `moon manifest script list --json`. Discover Lua files with `moon run --list`.",
         error.LockFileRequired, error.MissingFromLockfile, error.LockfileHashMismatch => "Synchronize the project with `moon sync`; use `moon sync --update` only when you intend to change the locked closure.",
         error.MaterializerFailed => "Run `moon doctor`, verify the package's native build prerequisites, then retry `moon sync`.",
         error.OfflineTransitiveArtifactMissing => "Retry online to stage the missing artifact, or add the exact artifact to a declared local registry before using `--offline`.",
@@ -277,7 +276,7 @@ fn recoveryHint(err: anyerror) ?[]const u8 {
         error.PackageNotFound => "Check the package name and registry prefix. LuaRocks packages use `rocks:<name>`; inspect configured registries with `moon registry list`.",
         error.DanglingSymlink => "Run `moon sync` to rebuild the projected environment. Do not repair files inside `.moonstone/env` by hand.",
         error.InvalidLinkPathMode => "Use `moon link` for a registered live link or `moon add path:<directory>` for a project-local dependency.",
-        error.MissingDashDash => "Add '--' immediately before the command or script you want to run, e.g. `moon exec -- <command>` or `moon orbit exec <orbit> -- <command>`.",
+        error.MissingDashDash => "Add '--' immediately before the command or script you want to run, e.g. `moon exec -- <command>`.",
         else => null,
     };
 }
@@ -291,18 +290,33 @@ pub fn reportError(
     about: []const u8,
     detail: ?CliErrorDetail,
 ) !void {
+    return reportErrorWithEmitter(allocator, io, stdout, json, err, about, detail, null);
+}
+
+pub fn reportErrorWithEmitter(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    json: bool,
+    err: CliError,
+    about: []const u8,
+    detail: ?CliErrorDetail,
+    stream: ?*@import("ndjson.zig").Emitter,
+) !void {
     if (err == error.AlreadyReported or err == error.HealthCheckFailed) return;
     if (err == error.ProjectRequiresNewerMoonstone or err == error.LockfileRequiresNewerMoonstone) {
         if (@import("moonstone").diagnostics.version_incompatibility.take(allocator)) |incompatibility| {
             defer incompatibility.deinit(allocator);
-            return reportVersionIncompatibility(allocator, io, stdout, json, err, about, incompatibility);
+            return reportVersionIncompatibility(allocator, io, stdout, json, err, about, incompatibility, stream);
         }
     }
     const contextual_detail = if (detail == null) @import("moonstone").diagnostics.error_context.take(allocator) else null;
     defer if (contextual_detail) |msg| allocator.free(msg);
 
     if (json) {
-        var emitter = @import("ndjson.zig").Emitter.init(allocator, stdout, "command");
+        var fallback = @import("ndjson.zig").Emitter.init(allocator, stdout, about);
+        const emitter = stream orelse &fallback;
+        if (emitter.finished) return;
         const err_name = @errorName(err);
         const value = try std.mem.concat(allocator, u8, &.{ "error.", err_name });
         defer allocator.free(value);
@@ -343,7 +357,6 @@ pub fn reportError(
                     .requirements = paths.requirements,
                 }),
                 .script_not_found => |snf| try emitter.fail(io, about, value, .{ .script = snf.name, .recovery = recoveryHint(err) }),
-                .orbit_not_found => |onf| try emitter.fail(io, about, value, .{ .orbit = onf.orbit, .recovery = recoveryHint(err) }),
                 .missing_dashdash => |md| try emitter.fail(io, about, value, .{ .command = md.command, .suggestion = md.suggestion, .recovery = recoveryHint(err) }),
             }
         } else if (contextual_detail) |msg| {
@@ -434,9 +447,6 @@ pub fn reportError(
                 .script_not_found => |snf| {
                     try stdout.print("Error: script '{s}' is not declared in moonstone.toml.\n", .{snf.name});
                 },
-                .orbit_not_found => |onf| {
-                    try stdout.print("Error: orbit '{s}' not found.\n", .{onf.orbit});
-                },
                 .missing_dashdash => |md| {
                     try stdout.print(
                         "Error: '{s}' requires a mandatory '--' separator before the command it runs. Nothing before '--' is ever passed to the child process, and Moonstone cannot tell where its own options end without it.\nTry: {s}\n",
@@ -469,8 +479,6 @@ pub fn reportError(
                 try stdout.print("Error: Moonstone's SQLite index is corrupt or is not a SQLite database. Run 'moon index rebuild' to recreate it.\n", .{});
             } else if (err == error.ConfigFileReadOnly) {
                 try stdout.print("Error: the active Moonstone config file is read-only or cannot be modified. Choose a writable --config-file, update its permissions, or use a writable MOONSTONE_CONFIG directory.\n", .{});
-            } else if (err == error.OrbitMissingInterpreter) {
-                try stdout.print("Error: orbit is missing an [interpreter] block in its moonstone.toml.\n", .{});
             } else if (manifestErrorDetail(err)) |error_detail| {
                 try stdout.print("Error: {s}\n", .{error_detail});
             } else {
@@ -528,6 +536,7 @@ fn reportVersionIncompatibility(
     err: CliError,
     about: []const u8,
     incompatibility: VersionIncompatibility,
+    stream: ?*@import("ndjson.zig").Emitter,
 ) !void {
     const message = try versionIncompatibilityMessage(allocator, incompatibility);
     defer allocator.free(message);
@@ -538,7 +547,9 @@ fn reportVersionIncompatibility(
         try stdout.print("Error: {s}\nNext: {s}\n", .{ message, recovery });
         return;
     }
-    var emitter = @import("ndjson.zig").Emitter.init(allocator, stdout, "command");
+    var fallback = @import("ndjson.zig").Emitter.init(allocator, stdout, about);
+    const emitter = stream orelse &fallback;
+    if (emitter.finished) return;
     const err_name = @errorName(err);
     const value = try std.mem.concat(allocator, u8, &.{ "error.", err_name });
     defer allocator.free(value);
@@ -585,7 +596,7 @@ test "version incompatibility messages name both versions" {
 
 test "recovery hints stay actionable and deterministic" {
     try std.testing.expectEqualStrings(
-        "List the project entrypoints with `moon manifest script list`, then run one with `moon run <name>`.",
+        "Inspect legacy entries with `moon manifest script list --json`. Discover Lua files with `moon run --list`.",
         recoveryHint(error.ScriptNotFound).?,
     );
     try std.testing.expectEqualStrings(

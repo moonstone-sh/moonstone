@@ -48,7 +48,25 @@ fn isCancellationRequested(flag: ?*const std.atomic.Value(bool)) bool {
     return if (flag) |value| value.load(.acquire) else false;
 }
 
+const idle = @import("idle_deadline.zig");
+
 fn doFetch(
+    allocator: std.mem.Allocator,
+    client: *std.http.Client,
+    url: []const u8,
+    extra_headers: ?[]const std.http.Header,
+    timeout_ms: u32,
+    on_progress: ?ProgressCallback,
+    progress_ctx: ?*anyopaque,
+    cancellation_flag: ?*const std.atomic.Value(bool),
+) anyerror!FetchResponse {
+    return idle.run(FetchResponse, client.io, timeout_ms, fetchUntilIdle, .{
+        allocator, client, url, extra_headers, timeout_ms, on_progress, progress_ctx, cancellation_flag,
+    }, error.HttpIdleTimeout);
+}
+
+fn fetchUntilIdle(
+    activity: *idle.Activity,
     allocator: std.mem.Allocator,
     client: *std.http.Client,
     url: []const u8,
@@ -114,6 +132,7 @@ fn doFetch(
     };
     if (isCancellationRequested(cancellation_flag)) return error.Cancelled;
 
+    activity.touch(client.io);
     const decompress_buffer: []u8 = switch (resp.head.content_encoding) {
         .identity => &.{},
         .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
@@ -133,7 +152,9 @@ fn doFetch(
     while (true) {
         if (isCancellationRequested(cancellation_flag)) return error.Cancelled;
         var chunk_buf: [8192]u8 = undefined;
-        const n = reader.readSliceShort(&chunk_buf) catch |err| {
+        var buffers = [_][]u8{&chunk_buf};
+        const n = reader.readVec(&buffers) catch |err| {
+            if (err == error.EndOfStream) break;
             if (err == error.ReadFailed) {
                 if (req.connection.?.getReadError()) |cause| {
                     if (cause == error.Canceled) return error.Canceled;
@@ -141,7 +162,8 @@ fn doFetch(
             }
             return err;
         };
-        if (n == 0) break;
+        if (n == 0) continue;
+        activity.touch(client.io);
         try out_list.appendSlice(allocator, chunk_buf[0..n]);
         downloaded += n;
         if (on_progress) |cb| {

@@ -64,14 +64,6 @@ fn writeManifest(manifest: *const manifest_mod.MoonstoneToml, writer: anytype) !
     }
     try writer.writeAll("],\"registries\":[");
     try writeRegistries(manifest, writer);
-    try writer.writeAll("],\"orbits\":[");
-    for (manifest.orbits.items, 0..) |orbit, index| {
-        if (index > 0) try writer.writeAll(",");
-        try writer.writeAll("{");
-        try writeJsonField(writer, "name", orbit.name, true);
-        try writeJsonField(writer, "path", orbit.path, false);
-        try writer.writeAll("}");
-    }
     try writer.writeAll("]");
 }
 

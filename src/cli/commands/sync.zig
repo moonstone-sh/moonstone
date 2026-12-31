@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const moonstone = @import("moonstone");
+const publication = @import("sync_publication.zig");
 const ndjson = @import("ndjson.zig");
 const router = @import("../router.zig");
 const progress_runtime = @import("../progress.zig");
@@ -193,7 +194,6 @@ fn projectedArtifactFromPkg(
             .link => "link",
             .path => "path",
             .artifact_hash => "store",
-            .workspace => "workspace",
         });
     }
     const pa_path = if (art_path) |p| try allocator.dupe(u8, p) else null;
@@ -433,6 +433,9 @@ const SyncWorkData = struct {
 /// sending progress events through the queue.
 fn syncWorker(wctx: *progress_runtime.WorkerContext) anyerror!void {
     const data: *SyncWorkData = @ptrCast(@alignCast(wctx.cmd_data orelse return error.WorkerMissingData));
+    const previous = data.ctx.cancellation;
+    data.ctx.cancellation = wctx.cancel;
+    defer data.ctx.cancellation = previous;
     data.cmd.runImpl(data.ctx, data.backend orelse .{ .queue = wctx }) catch |err| {
         // Stash error_detail for the main thread to pick up.
         if (data.ctx.error_detail) |detail| {
@@ -655,9 +658,6 @@ fn queueResolvedPackageInventory(
         .link => "link",
         .path => "path",
         .artifact_hash => "store",
-        // Reported distinctly so a workspace member is visible as such in
-        // task output, rather than masquerading as a path or link dependency.
-        .workspace => "workspace",
     };
     var task_buffer: [512]u8 = undefined;
     const task_id = try task_protocol.formatId(&task_buffer, kind, target, resolver, canon_name, pkg.version);
@@ -700,12 +700,7 @@ fn reportLockedReplayReady(
     const resolver = if (entry.resolver.len > 0) entry.resolver else "locked";
     var task_buffer: [512]u8 = undefined;
     const task_id = task_protocol.formatId(&task_buffer, .replay, target, resolver, canon_name, entry.version) catch return;
-    // Workspace members replay through here too, so name the source by what
-    // the lock actually recorded rather than hardcoding "link/path".
-    const source_label = if (std.mem.eql(u8, entry.source_kind, "workspace"))
-        "reused workspace member"
-    else
-        "reused local link/path";
+    const source_label = "reused local link/path";
     reporter.report(io, task_id, 1, "completed", source_label, .{
         .package = canon_name,
         .version = entry.version,
@@ -884,9 +879,7 @@ const DownloadPool = struct {
     fn run(self: *DownloadPool) void {
         while (true) {
             // Cooperative cancellation: stop picking up new jobs.
-            if (self.wctx) |w| {
-                if (w.isCancelled()) return;
-            }
+            if (self.reporter.isCancelled()) return;
             const idx = self.next.fetchAdd(1, .monotonic);
             if (idx >= self.jobs.len) return;
             self.processJob(idx);
@@ -1015,7 +1008,7 @@ const DownloadPool = struct {
 
     fn isCancelled(context: *anyopaque) bool {
         const self: *DownloadPool = @ptrCast(@alignCast(context));
-        return if (self.wctx) |wctx| wctx.isCancelled() else false;
+        return self.reporter.isCancelled();
     }
 };
 
@@ -1587,12 +1580,12 @@ const RocksPool = struct {
 
     fn isMaterializationWaveCancelled(context: *anyopaque) bool {
         const wave: *MaterializationWave = @ptrCast(@alignCast(context));
-        return if (wave.pool.wctx) |wctx| wctx.isCancelled() else false;
+        return wave.pool.reporter.isCancelled();
     }
 
     fn isCancelled(context: *anyopaque) bool {
         const self: *RocksPool = @ptrCast(@alignCast(context));
-        return if (self.wctx) |wctx| wctx.isCancelled() else false;
+        return self.reporter.isCancelled();
     }
 };
 
@@ -1791,7 +1784,7 @@ const LockedReplayPool = struct {
                 .is_cancelled = struct {
                     fn check(context: *anyopaque) bool {
                         const current: *Wave = @ptrCast(@alignCast(context));
-                        return if (current.pool.wctx) |wctx| wctx.isCancelled() else false;
+                        return current.pool.reporter.isCancelled();
                     }
                 }.check,
             };
@@ -1823,7 +1816,7 @@ const LockedReplayPool = struct {
 
     fn isCancelled(context: *anyopaque) bool {
         const self: *LockedReplayPool = @ptrCast(@alignCast(context));
-        return if (self.wctx) |wctx| wctx.isCancelled() else false;
+        return self.reporter.isCancelled();
     }
 };
 
@@ -1935,7 +1928,6 @@ pub const SyncCommand = struct {
     offline: bool = false,
     json: bool = false,
     quiet: bool = false,
-    all: bool = false,
     target_arg: ?[]const u8 = null,
     jobs_arg: ?[]const u8 = null,
     progress_arg: ?[]const u8 = null,
@@ -1947,10 +1939,9 @@ pub const SyncCommand = struct {
             \\Synchronizes the project environment with moonstone.toml and moonstone.lock.
             \\
             \\Flags:
-            \\  --all        Sync the root and its declared child projects, in order
             \\  --locked     Error if moonstone.lock is out of sync
             \\  --update     Re-resolve dependencies and update moonstone.lock within constraints
-            \\  --check      Validate lockfile/env without modifying files
+            \\  --check      Validate selected profile and store, plus env for host
             \\  --offline    Do not connect to remote registries
             \\  --target <triple>  Resolve and lock a concrete target profile
             \\  --jobs <N>   Limit concurrent realization workers (default: min(CPUs, 8))
@@ -1974,43 +1965,38 @@ pub const SyncCommand = struct {
             }
         }
 
-        // JSON mode: run synchronously with direct stdout (emitter handles output).
-        // Non-JSON mode: run on a worker thread with the progress UI on the main thread.
-        if (self.json) {
-            return self.runCancellable(ctx, .{ .direct = ctx.stdout });
-        }
-        if (self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "plain")) {
-            return self.runCancellable(ctx, .{ .direct = ctx.stderr });
-        }
-
-        if (self.quiet) {
-            return self.runCancellable(ctx, .silent);
-        }
-
-        const force_fancy = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "fancy");
-        if (!force_fancy and (ctx.env.get("CI") != null or ctx.env.get("MOONSTONE_NO_PROGRESS") != null)) {
-            return self.runCancellable(ctx, .{ .direct = ctx.stderr });
-        }
-
-        var data = SyncWorkData{ .cmd = self, .ctx = ctx };
-        progress_runtime.runWithProgress(ctx.io, ctx.stderr, ctx.allocator, ctx.env, syncWorker, &data) catch |err| {
-            if (data.error_detail) |detail| {
-                ctx.error_detail = detail;
+        const fancy = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "fancy");
+        const plain = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "plain");
+        const show_ui = !self.json and !self.quiet and !plain and
+            (fancy or (ctx.env.get("CI") == null and ctx.env.get("MOONSTONE_NO_PROGRESS") == null));
+        const events = if (self.json) ctx.events(name) else null;
+        ctx.published_count = 0;
+        ctx.sync_stage = "startup";
+        var data = SyncWorkData{ .cmd = self, .ctx = ctx, .backend = if (show_ui) null else if (self.quiet) .silent else .{ .direct = if (self.json) ctx.stdout else ctx.stderr } };
+        progress_runtime.runWorker(ctx.io, ctx.stderr, ctx.allocator, ctx.env, syncWorker, &data, show_ui) catch |err| {
+            if (data.error_detail) |detail| ctx.error_detail = detail;
+            if (err == error.Cancelled or err == error.Canceled) {
+                // The worker group has joined. Terminal output belongs to the
+                // uncancelled caller, including when a worker was blocked in I/O.
+                if (events) |stream| {
+                    if (!stream.finished) try stream.fail(ctx.io, name, "error.Cancelled", .{
+                        .error_name = "Cancelled",
+                        .stage = ctx.sync_stage,
+                        .published = ctx.published_count,
+                        .retry = "moon sync",
+                    });
+                } else if (!self.quiet) {
+                    try ctx.stderr.print("Sync cancelled during {s}. Published {d} project(s). Retry with moon sync.\n", .{ ctx.sync_stage, ctx.published_count });
+                }
+                return error.Cancelled;
             }
             return err;
         };
     }
 
-    fn runCancellable(self: SyncCommand, ctx: *router.Context, backend: progress_runtime.ProgressBackend) !void {
-        var data = SyncWorkData{ .cmd = self, .ctx = ctx, .backend = backend };
-        progress_runtime.runWithoutProgress(ctx.io, ctx.stderr, ctx.allocator, ctx.env, syncWorker, &data) catch |err| {
-            if (data.error_detail) |detail| ctx.error_detail = detail;
-            return err;
-        };
-    }
-
     pub fn runImpl(self: SyncCommand, ctx: *router.Context, backend: progress_runtime.ProgressBackend) !void {
-        if (self.all) return self.runWorkspace(ctx, backend);
+        try ctx.checkCancellation();
+        ctx.sync_stage = "project";
         const allocator = ctx.allocator;
         const io = ctx.io;
         const stdout = ctx.stdout;
@@ -2023,11 +2009,10 @@ pub const SyncCommand = struct {
         profiler.mark("sync.begin");
 
         var report = SyncReport{};
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, name) else null;
-        const emitter = ctx.workspace_emitter orelse (if (emitter_obj) |*e| e else null);
+        const emitter = if (self.json) ctx.events(name) else null;
 
         if (emitter) |e| if (!self.check) {
-            try e.emit(io, .START, name, "sync.begin", .{
+            try e.emit(io, if (e.seq == 1) .START else .STATUS, name, "sync.begin", .{
                 .locked = self.locked,
                 .update = self.update,
                 .offline = self.offline,
@@ -2037,12 +2022,32 @@ pub const SyncCommand = struct {
         const project_root = try moonstone.project.discovery.enterRoot(allocator, io, ".");
         defer project_root.deinit(allocator);
 
+        const root = std.Io.Dir.cwd();
+        const project_writer = if (!self.check) publication.acquire(root, io) catch |err| {
+            if (err == error.ProjectSyncBusy) ctx.error_detail = .{ .message = .{ .msg = "Another sync is writing this project. Retry when it completes." } };
+            return err;
+        } else null;
+        defer if (project_writer) |file| file.close(io);
+        if (self.check) {
+            if (try publication.needsRecovery(root, io)) {
+                ctx.error_detail = .{ .message = .{ .msg = "Sync publication is incomplete. Run 'moon sync' to recover the project." } };
+                return error.SyncRecoveryRequired;
+            }
+        } else {
+            const recovery = try publication.recover(root, io, allocator);
+            if (recovery != .none) {
+                if (emitter) |e| try e.emit(io, .STATUS, name, "sync.recovered", .{ .action = @tagName(recovery) });
+            }
+        }
+
         const mt_content = std.Io.Dir.cwd().readFileAlloc(io, "moonstone.toml", allocator, std.Io.Limit.limited(1024 * 1024)) catch |err| {
             if (err == error.FileNotFound) return error.NoProjectFound;
             return err;
         };
         defer allocator.free(mt_content);
 
+        const lock_snapshot = if (self.check) null else try publication.readLock(root, io, allocator);
+        defer if (lock_snapshot) |bytes| allocator.free(bytes);
         var mt = try moonstone.domain.manifest.MoonstoneToml.parse(allocator, mt_content);
         defer mt.deinit(allocator);
         if (!self.check) try @import("project_registry.zig").register(ctx, project_root.path);
@@ -2071,17 +2076,11 @@ pub const SyncCommand = struct {
             return try self.runCheck(ctx, &mt, &idx);
         }
 
-        var existing_lock = blk: {
-            const lock_content = std.Io.Dir.cwd().readFileAlloc(io, "moonstone.lock", allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
-                if (err == error.FileNotFound) {
-                    if (self.locked) return error.LockfileOutOfSync;
-                    break :blk moonstone.domain.lockfile.LockFile.init(allocator);
-                }
-                return err;
-            };
-            defer allocator.free(lock_content);
-            break :blk try moonstone.domain.lockfile.LockFile.parse(allocator, lock_content);
-        };
+        if (self.locked and lock_snapshot == null) return error.LockfileOutOfSync;
+        var existing_lock = if (lock_snapshot) |bytes|
+            try moonstone.domain.lockfile.LockFile.parse(allocator, bytes)
+        else
+            moonstone.domain.lockfile.LockFile.init(allocator);
         defer existing_lock.deinit();
 
         const build_env = try mt.resolveBuildEnv(allocator, env);
@@ -2147,6 +2146,7 @@ pub const SyncCommand = struct {
         } else null;
         var plain_task_mutex: std.Io.Mutex = .init;
         const task_reporter = task_protocol.Reporter{
+            .cancellation = ctx.cancellation,
             .emitter = emitter,
             .wctx = switch (backend) {
                 .direct => null,
@@ -2157,13 +2157,8 @@ pub const SyncCommand = struct {
             .plain_mutex = if (plain_task_writer != null) &plain_task_mutex else null,
         };
 
-        // Helper to check for user cancellation (Ctrl-C) in queue mode.
-        const cancelled = switch (backend) {
-            .direct => false,
-            .queue => |w| w.isCancelled(),
-            .silent => false,
-        };
-        if (cancelled) return error.Cancelled;
+        ctx.sync_stage = "resolution";
+        try ctx.checkCancellation();
 
         // 1. Determine active runtime
         const resolve_started_ns = nowNs(io);
@@ -2555,45 +2550,8 @@ pub const SyncCommand = struct {
             if (!target_is_host) @ptrCast(&lazy_rockspec_parser) else null,
             targets.items,
         );
-        // Declared orbit members resolve locally, before the store, links or
-        // any registry. Loaded here because this provider is what resolves the
-        // whole dependency graph, so membership applies transitively: a member
-        // depending on a sibling member resolves locally at every depth.
-        //
-        // Empty for a standalone project, which leaves resolution byte-for-byte
-        // as it was.
-        provider_impl.workspace = try moonstone.resolution.sources.workspace.load(
-            allocator,
-            io,
-            project_root.path,
-            &mt,
-        );
-        // Cycles are checked before resolution, not during it. Workspace
-        // resolution made `a -> b -> a` far easier to write by accident -- the
-        // registry/link friction that used to obscure it is gone -- and a
-        // cycle is a build-ORDER problem, so it is decided by these
-        // declarations rather than by the solver.
-        if (try moonstone.resolution.sources.workspace.detectCycle(allocator, provider_impl.workspace)) |cycle_found| {
-            var cycle = cycle_found;
-            defer cycle.deinit(allocator);
-            var msg = std.ArrayList(u8).empty;
-            defer msg.deinit(allocator);
-            try msg.appendSlice(allocator, "dependency cycle between workspace members:\n");
-            for (cycle.chain, 0..) |member_name, i| {
-                if (i == 0) {
-                    try msg.appendSlice(allocator, "  ");
-                } else {
-                    try msg.appendSlice(allocator, "    -> ");
-                }
-                try msg.appendSlice(allocator, member_name);
-                try msg.appendSlice(allocator, "\n");
-            }
-            moonstone.diagnostics.error_context.setFmt(allocator, "{s}", .{msg.items});
-            return error.WorkspaceDependencyCycle;
-        }
         profiler.spanCount("sync.provider.plan", profile_span, "targets", targets.items.len);
         defer {
-            provider_impl.workspace.deinit(allocator);
             provider_impl.deinit();
             allocator.destroy(provider_impl);
         }
@@ -2629,6 +2587,9 @@ pub const SyncCommand = struct {
         } else if (existing_lock.version == 2) {
             for (existing_lock.packages.items) |*entry| try replay_entries.append(allocator, entry);
         }
+
+        // A former member must never silently fall through to a same-named registry package.
+        if (!self.update or self.locked) try rejectLegacySources(replay_entries.items);
 
         var solution: std.StringArrayHashMapUnmanaged(moonstone.resolution.candidate.ResolvedArtifact) = .empty;
         defer {
@@ -2716,34 +2677,15 @@ pub const SyncCommand = struct {
                 }
                 const is_link = std.mem.eql(u8, entry.artifact_hash, "link");
                 const is_path = std.mem.eql(u8, entry.artifact_hash, "path");
-                // Keyed on source_kind, not artifact_hash: the sentinel is a
-                // lockfile artifact_hash value, not something to reason from.
-                const is_workspace = std.mem.eql(u8, entry.source_kind, "workspace");
-
-                if (is_link or is_path or is_workspace) {
-                    // Reconstructed directly from lockfile metadata. All three
-                    // are already-on-disk sources, so there is nothing to fetch
-                    // and no artifact to look up by hash -- without this branch
-                    // a workspace member falls through to the remote replay
-                    // scheduler and fails as PackageNotFound on the SECOND
-                    // `moon sync`, once the first one has written a lock to
-                    // replay. Resolution worked; only replay was missing.
+                if (is_link or is_path) {
                     const source_path = if (is_link)
                         try allocator.dupe(u8, entry.source)
                     else
-                        // Workspace `source` is the member's workspace-relative
-                        // rel_path, resolved against the root exactly like a
-                        // path dependency's.
                         try moonstone.resolution.sources.path.resolveLockSource(allocator, project_root.path, entry.source);
                     defer allocator.free(source_path);
-                    const source_label = if (is_link) "link" else if (is_path) "path" else "workspace";
+                    const source_label = if (is_link) "link" else "path";
                     try checkLocalSourceAvailableForReplay(allocator, io, entry.name, entry.version, source_label, source_path);
-                    // A workspace member deliberately does not carry its own
-                    // interpreter triple -- the root workspace's runtime governs
-                    // every member -- so there is no per-member ABI to check.
-                    if (!is_workspace) {
-                        try checkLinkedRuntimeAbiForReplay(allocator, io, ctx, &mt, active_lua_abi, entry.name, entry.version, source_path);
-                    }
+                    try checkLinkedRuntimeAbiForReplay(allocator, io, ctx, &mt, active_lua_abi, entry.name, entry.version, source_path);
                     // These entries never enter the remote replay scheduler.
                     // They still belong to the replay closure, already ready,
                     // and must be inventoried before the direct insertion into
@@ -2759,14 +2701,6 @@ pub const SyncCommand = struct {
                         .local_path = if (source_path.len > 0) try allocator.dupe(u8, source_path) else null,
                         .origin = if (is_link)
                             .{ .link = try allocator.dupe(u8, source_path) }
-                        else if (is_workspace)
-                            // rel_path stays workspace-relative: an absolute
-                            // path here is what makes a checkout mean different
-                            // things on different machines.
-                            .{ .workspace = .{
-                                .member = try allocator.dupe(u8, entry.name),
-                                .rel_path = try allocator.dupe(u8, entry.source),
-                            } }
                         else
                             .{ .path = try allocator.dupe(u8, source_path) },
                         .location = .{ .local_path = try allocator.dupe(u8, source_path) },
@@ -2942,10 +2876,7 @@ pub const SyncCommand = struct {
                 try provider_impl.luaMetadataInterpreter(),
             );
             defer metadata_prefetch.deinit();
-            switch (backend) {
-                .queue => |wctx| metadata_prefetch.setCancellationFlag(wctx.cancel),
-                .direct, .silent => metadata_prefetch.setCancellationFlag(null),
-            }
+            metadata_prefetch.setCancellationFlag(ctx.cancellation);
             var metadata_task_context = MetadataPrefetchTaskContext{
                 .io = io,
                 .reporter = task_reporter,
@@ -3342,12 +3273,8 @@ pub const SyncCommand = struct {
             backend.phase("Materializing {d} packages...", .{solution.count()});
         }
 
-        // Check for cancellation before starting materialization.
-        if (switch (backend) {
-            .direct => false,
-            .queue => |w| w.isCancelled(),
-            .silent => false,
-        }) return error.Cancelled;
+        ctx.sync_stage = "materialization";
+        try ctx.checkCancellation();
 
         // ── Phase 1: Parallel download + materialize remote packages ───────
         var download_jobs = std.ArrayList(DownloadJob).empty;
@@ -3823,29 +3750,6 @@ pub const SyncCommand = struct {
                     continue;
                 }
 
-                // A workspace member is live source on disk too, so it needs
-                // the same environment projection a path dependency gets --
-                // otherwise it resolves and locks correctly but never lands on
-                // package.path, and `require`ing the member you just declared
-                // fails while `moon sync` reports success.
-                //
-                // Unlike link/path this does NOT `continue`: the generic branch
-                // below already writes the right lock entry for a member
-                // (resolver/source_kind `workspace`, workspace-relative source,
-                // portable_source replay), so only the projection was missing.
-                if (pkg.origin == .workspace) {
-                    try live_links.append(allocator, .{
-                        .name = try allocator.dupe(u8, pkg_name_sol),
-                        .source_path = try allocator.dupe(u8, lp),
-                        .mode = try allocator.dupe(u8, "workspace"),
-                        .pkg_name = try allocator.dupe(u8, pkg.name),
-                        .pkg_version = try allocator.dupe(u8, pkg.version),
-                        .pkg_kind = pkg.kind,
-                        .role = roleForResolvedPackage(&mt, pkg_name_sol),
-                    });
-                    report.path_link_projections += 1;
-                }
-
                 if (pkg.artifact_hash.len > 0) {
                     if (std.mem.eql(u8, pkg.name, rt_res.name)) {
                         continue;
@@ -3900,7 +3804,6 @@ pub const SyncCommand = struct {
                                 .moonstone_registry => "moonstone",
                                 .link => "link",
                                 .path => "path",
-                                .workspace => "workspace",
                                 .artifact_hash => blk: {
                                     if (existing_lock.find(pkg.name)) |ex_pkg| {
                                         if (ex_pkg.resolver.len > 0 and !std.mem.eql(u8, ex_pkg.resolver, "store")) {
@@ -3920,18 +3823,14 @@ pub const SyncCommand = struct {
                                 .link => |p| try allocator.dupe(u8, p),
                                 .path => |p| try allocator.dupe(u8, p),
                                 .artifact_hash => &.{},
-                                .workspace => |w| try allocator.dupe(u8, w.rel_path),
                             },
-                            .source_kind = if (pkg.origin == .workspace) try allocator.dupe(u8, "workspace") else if (store_source_kind.len > 0) try allocator.dupe(u8, store_source_kind) else &.{},
+                            .source_kind = if (store_source_kind.len > 0) try allocator.dupe(u8, store_source_kind) else &.{},
                             .source_payload = if (store_source_payload.len > 0) try allocator.dupe(u8, store_source_payload) else &.{},
                             .source_url = if (store_source_url.len > 0) try allocator.dupe(u8, store_source_url) else &.{},
                             .rockspec = if (store_rockspec.len > 0) try allocator.dupe(u8, store_rockspec) else if (pkg.rockspec.len > 0) try allocator.dupe(u8, pkg.rockspec) else &.{},
                             .rockspec_hash = if (store_rockspec_hash.len > 0) try allocator.dupe(u8, store_rockspec_hash) else if (pkg.rockspec_hash.len > 0) try allocator.dupe(u8, pkg.rockspec_hash) else &.{},
                             .rockspec_payload = if (store_rockspec_payload.len > 0) try allocator.dupe(u8, store_rockspec_payload) else &.{},
                             .replay_mode = blk: {
-                                if (pkg.origin == .workspace) {
-                                    break :blk moonstone.domain.replay_contract.ReplayMode.portable_source;
-                                }
                                 const sk = if (store_source_kind.len > 0) store_source_kind else "";
                                 if (std.mem.eql(u8, sk, "zig_cc") or std.mem.eql(u8, sk, "cmake") or std.mem.eql(u8, sk, "native_cmodule")) {
                                     break :blk moonstone.domain.replay_contract.ReplayMode.declared_host;
@@ -4048,23 +3947,14 @@ pub const SyncCommand = struct {
                         .link => |p| try allocator.dupe(u8, p),
                         .path => |p| try allocator.dupe(u8, p),
                         .artifact_hash => &.{},
-                        .workspace => |w| try allocator.dupe(u8, w.rel_path),
                     },
-                    .source_kind = if (pkg.origin == .workspace) try allocator.dupe(u8, "workspace") else if (store_source_kind.len > 0) try allocator.dupe(u8, store_source_kind) else &.{},
+                    .source_kind = if (store_source_kind.len > 0) try allocator.dupe(u8, store_source_kind) else &.{},
                     .source_payload = if (store_source_payload.len > 0) try allocator.dupe(u8, store_source_payload) else &.{},
                     .source_url = if (store_source_url.len > 0) try allocator.dupe(u8, store_source_url) else &.{},
                     .rockspec = if (store_rockspec.len > 0) try allocator.dupe(u8, store_rockspec) else if (pkg.rockspec.len > 0) try allocator.dupe(u8, pkg.rockspec) else &.{},
                     .rockspec_hash = if (store_rockspec_hash.len > 0) try allocator.dupe(u8, store_rockspec_hash) else if (pkg.rockspec_hash.len > 0) try allocator.dupe(u8, pkg.rockspec_hash) else &.{},
                     .rockspec_payload = if (store_rockspec_payload.len > 0) try allocator.dupe(u8, store_rockspec_payload) else &.{},
                     .replay_mode = blk: {
-                        // A workspace member replays from the repository
-                        // itself, not from an artifact: the source is right
-                        // there at `source` (workspace-relative). Marking it
-                        // artifact_only would make replay demand a registry
-                        // artifact that will never exist for a member.
-                        if (pkg.origin == .workspace) {
-                            break :blk moonstone.domain.replay_contract.ReplayMode.portable_source;
-                        }
                         const sk = if (store_source_kind.len > 0) store_source_kind else "";
                         if (std.mem.eql(u8, sk, "zig_cc") or std.mem.eql(u8, sk, "cmake") or std.mem.eql(u8, sk, "native_cmodule")) {
                             break :blk moonstone.domain.replay_contract.ReplayMode.declared_host;
@@ -4252,8 +4142,6 @@ pub const SyncCommand = struct {
             next_lock.deduplicateRealizations();
             try next_lock.validateProfiles();
             next_lock.pruneUnreferencedRealizations();
-            // Publish a complete lockfile or keep the previous one intact.
-            try publishLock(allocator, io, &next_lock);
         } else if (lock_gains_scoped_realizations) {
             // A replayed lock that predates the tool-scoped realizations it
             // needs: record them in the replayed profile, leaving the rest as is.
@@ -4295,114 +4183,92 @@ pub const SyncCommand = struct {
             next_lock.deduplicateRealizations();
             try next_lock.validateProfiles();
             next_lock.pruneUnreferencedRealizations();
-            try publishLock(allocator, io, &next_lock);
         }
 
-        if (!target_is_host) {
-            report.total_ms = elapsedMs(io, started_ns);
+        const rendered = if (!replay_lock or lock_gains_scoped_realizations)
+            try moonstone.domain.lockfile.render(allocator, &next_lock, lock_snapshot)
+        else
+            null;
+        defer if (rendered) |bytes| allocator.free(bytes);
+        const replacement = if (rendered != null and lock_snapshot != null and std.mem.eql(u8, rendered.?, lock_snapshot.?)) null else rendered;
+        errdefer {
+            const prior = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(prior);
+            _ = publication.recover(root, io, allocator) catch {
+                ctx.error_detail = .{ .message = .{ .msg = "Sync recovery is pending. Run 'moon sync' again before using this project." } };
+            };
+        }
+        const old_revision = if (emitter != null and lock_snapshot != null) try moonstone.domain.lock_protocol.storageRevision(allocator, lock_snapshot.?) else null;
+        defer if (old_revision) |value| allocator.free(value);
+        const new_revision = if (emitter != null and replacement != null) try moonstone.domain.lock_protocol.storageRevision(allocator, replacement.?) else null;
+        defer if (new_revision) |value| allocator.free(value);
+
+        ctx.sync_stage = "staging";
+        try ctx.checkCancellation();
+        try publication.prepare(root, io, replacement);
+        if (target_is_host) {
+            const link_started_ns = nowNs(io);
+            profile_span = profiler.now();
             if (emitter) |e| {
-                try finishSync(ctx, e, "sync.complete", .{ .summary = report, .target = lock_target, .projected = false });
+                try e.emit(io, .STATUS, name, "env.link.begin", .{ .artifacts = projected_artifacts.items.len, .links = live_links.items.len });
             } else {
-                backend.phaseDone("Target profile synchronized; host environment was not projected.", .{});
+                backend.phase("Linking project environment...", .{});
             }
-            return;
+            try moonstone.project.linker.link_project_env_at(allocator, io, std.Io.Dir.cwd(), idx, projected_artifacts.items, live_links.items, publication.staged, env, rt_res.name, .{
+                .name = mt.package.name,
+                .version = mt.package.version,
+                .kind = mt.package.kind.as_string(),
+                .description = mt.package.description,
+            });
+            if (try countEnvIssues(allocator, io, publication.staged) != 0) {
+                ctx.error_detail = .{ .message = .{ .msg = "The staged environment has missing files or broken links. The previous environment was preserved. Run 'moon doctor' to inspect the store." } };
+                return error.InvalidStagedEnvironment;
+            }
+            report.linked = projected_artifacts.items.len + live_links.items.len;
+            report.env_refreshed = true;
+            report.link_ms = elapsedMs(io, link_started_ns);
+            profiler.spanCount("sync.env.link", profile_span, "artifacts", projected_artifacts.items.len + live_links.items.len);
         }
-
-        // ── Phase 3: Link environment (serial/finalized) ─────────────────────
-        // Linking is inherently serial: it writes symlinks and projection
-        // metadata into a single project environment directory.  All
-        // downloads, hash verification, and store commits are complete.
-        // 5. Link environment
-        const link_started_ns = nowNs(io);
-        profile_span = profiler.now();
-        if (emitter) |e| {
-            try e.emit(io, .STATUS, name, "env.link.begin", .{ .artifacts = projected_artifacts.items.len, .links = live_links.items.len });
-        } else {
-            backend.phase("Linking project environment...", .{});
+        publication.verifyInputs(root, io, allocator, mt_content, lock_snapshot) catch |err| {
+            if (err == error.ProjectChangedDuringSync) ctx.error_detail = .{ .message = .{ .msg = "The manifest or lockfile changed during sync. No staged changes were published. Review the changes and retry." } };
+            return err;
+        };
+        ctx.sync_stage = "publication";
+        var cleanup_pending = false;
+        try ctx.checkCancellation();
+        {
+            const prior = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(prior);
+            try publication.publish(root, io, target_is_host, replacement != null);
+            ctx.recordPublication();
+            // A failed cleanup is safe to retry on the next sync. The final
+            // rename has committed and must never be reported as a rollback.
+            _ = publication.recover(root, io, allocator) catch {
+                cleanup_pending = true;
+            };
         }
-        try moonstone.project.linker.link_project_env_at(allocator, io, std.Io.Dir.cwd(), idx, projected_artifacts.items, live_links.items, ".moonstone/env", env, rt_res.name, .{
-            .name = mt.package.name,
-            .version = mt.package.version,
-            .kind = mt.package.kind.as_string(),
-            .description = mt.package.description,
-        });
-        report.linked = projected_artifacts.items.len + live_links.items.len;
-        report.env_refreshed = true;
-        report.link_ms = elapsedMs(io, link_started_ns);
-        profiler.spanCount("sync.env.link", profile_span, "artifacts", projected_artifacts.items.len + live_links.items.len);
+        if (target_is_host) moonstone.project.linker.refreshLspConfig(allocator, io, root, active_lua_abi);
         report.total_ms = elapsedMs(io, started_ns);
-
         if (emitter) |e| {
             try finishSync(ctx, e, "sync.complete", .{
                 .summary = report,
+                .target = lock_target,
+                .runtime = rt_res.name,
+                .lua_abi = active_lua_abi,
+                .projected = target_is_host,
+                .previous_revision = old_revision,
+                .storage_revision = new_revision orelse old_revision,
+                .cleanup_pending = cleanup_pending,
             });
-        } else {
+        } else if (target_is_host) {
             backend.phaseDone("Project environment synchronized.", .{});
+        } else {
+            backend.phaseDone("Target profile synchronized; host environment was not projected.", .{});
         }
-    }
-
-    fn runWorkspace(self: SyncCommand, ctx: *router.Context, backend: progress_runtime.ProgressBackend) !void {
-        if (ctx.orbit_selected) {
-            ctx.error_detail = .{ .message = .{ .msg = "Use `sync --all` at the workspace root, or `--orbit NAME sync` for one child." } };
-            return error.ConflictingWorkspaceSelection;
-        }
-        const root = try moonstone.project.discovery.enterRoot(ctx.allocator, ctx.io, ".");
-        defer root.deinit(ctx.allocator);
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(ctx.io, "moonstone.toml", ctx.allocator, std.Io.Limit.limited(1024 * 1024));
-        defer ctx.allocator.free(bytes);
-        var manifest = try moonstone.domain.manifest.MoonstoneToml.parse(ctx.allocator, bytes);
-        defer manifest.deinit(ctx.allocator);
-        const orbits = try moonstone.project.orbits.resolveOrbits(ctx.allocator, ctx.io, root.path, &manifest);
-        defer {
-            for (orbits) |*orbit| orbit.deinit(ctx.allocator);
-            ctx.allocator.free(orbits);
-        }
-        // Validate canonical children before touching any project.
-        for (orbits) |orbit| {
-            const checked = try @import("orbit_selection.zig").select(ctx.allocator, ctx.io, orbit.name);
-            ctx.allocator.free(checked);
-        }
-        var workspace_events = ndjson.Emitter.init(ctx.allocator, ctx.stdout, "sync");
-        const previous_emitter = ctx.workspace_emitter;
-        defer ctx.workspace_emitter = previous_emitter;
-        if (self.json) {
-            ctx.workspace_emitter = &workspace_events;
-            try workspace_events.emit(ctx.io, .START, root.path, "workspace.begin", .{ .projects = orbits.len + 1 });
-        }
-        var child = self;
-        child.all = false;
-        const previous_directory = ctx.working_directory;
-        defer ctx.working_directory = previous_directory;
-        defer moonstone.platform.fs.setCurrentPath(ctx.io, root.path) catch {};
-        ctx.working_directory = root.path;
-        if (self.json) try workspace_events.emit(ctx.io, .INFO, root.path, "project.begin", .{ .root = true });
-        child.runImpl(ctx, backend) catch |err| {
-            if (self.json and err != error.AlreadyReported) {
-                try workspace_events.fail(ctx.io, root.path, try std.fmt.allocPrint(ctx.allocator, "error.{s}", .{@errorName(err)}), .{ .error_name = @errorName(err), .project = root.path, .root = true });
-                return error.AlreadyReported;
-            }
-            return err;
-        };
-        for (orbits) |orbit| {
-            try moonstone.platform.fs.setCurrentPath(ctx.io, orbit.path);
-            ctx.working_directory = orbit.path;
-            if (self.json) try workspace_events.emit(ctx.io, .INFO, orbit.path, "project.begin", .{ .orbit = orbit.name });
-            child.runImpl(ctx, backend) catch |err| {
-                ctx.error_detail = .{ .message = .{ .msg = try std.fmt.allocPrint(ctx.allocator, "Sync failed for orbit '{s}' ({s}): {s}. Earlier projects may already be synchronized; no rollback was attempted. Retry with `moon --orbit {s} sync` to inspect this member.", .{ orbit.name, orbit.path, @errorName(err), orbit.name }) } };
-                if (self.json and err != error.AlreadyReported) {
-                    try workspace_events.fail(ctx.io, orbit.path, try std.fmt.allocPrint(ctx.allocator, "error.{s}", .{@errorName(err)}), .{ .error_name = @errorName(err), .orbit = orbit.name, .project = orbit.path, .message = ctx.error_detail.?.message.msg });
-                    ctx.error_detail = null;
-                    return error.AlreadyReported;
-                }
-                if (!self.json and err == error.AlreadyReported) try ctx.stderr.print("Workspace stopped at orbit '{s}' ({s}); earlier projects remain synchronized.\n", .{ orbit.name, orbit.path });
-                return err;
-            };
-        }
-        if (self.json) try workspace_events.terminate(ctx.io, root.path, "workspace.complete", .{ .projects = orbits.len + 1 });
     }
 
     fn finishSync(ctx: *router.Context, emitter: *ndjson.Emitter, value: []const u8, data: anytype) !void {
-        if (ctx.workspace_emitter != null) {
+        if (!std.mem.eql(u8, emitter.command, name)) {
             try emitter.emit(ctx.io, .STATUS, ctx.working_directory orelse name, value, data);
         } else try emitter.terminate(ctx.io, name, value, data);
     }
@@ -4412,8 +4278,7 @@ pub const SyncCommand = struct {
         const io = ctx.io;
         const stdout = ctx.stdout;
 
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, name) else null;
-        const emitter = ctx.workspace_emitter orelse (if (emitter_obj) |*e| e else null);
+        const emitter = if (self.json) ctx.events(name) else null;
 
         if (emitter) |e| {
             try e.emit(io, .START, name, "check.begin", .{});
@@ -4443,11 +4308,35 @@ pub const SyncCommand = struct {
         };
         defer lf.deinit();
 
-        issues += try self.checkDependencies(allocator, io, emitter, stdout, "dependencies", mt.dependencies.items, &lf, idx);
+        // Each host needs only its own projection and store artifacts. Foreign
+        // profiles can also be checked explicitly without a local environment.
+        const target = self.target_arg orelse moonstone.platform.target.hostTargetLiteral();
+        moonstone.platform.target.validate(target) catch return error.UnsupportedTarget;
+        var entries = std.ArrayList(*const moonstone.domain.lockfile.LockEntry).empty;
+        defer entries.deinit(allocator);
+        if (lf.version == 3 and issues == 0) {
+            const runtime = moonstone.domain.package_spec.canonicalOfficialRuntime(mt.runtimeName());
+            if (findLockedRuntimeProfile(&lf, target, runtime, mt.runtimeName(), mt.runtimeAbi())) |profile| {
+                for (profile.packages) |reference| {
+                    const entry = lf.findRealization(reference.realization_hash) orelse return error.LockfileOutOfSync;
+                    try entries.append(allocator, entry);
+                }
+            } else {
+                issues += 1;
+                const msg = try std.fmt.allocPrint(allocator, "moonstone.lock has no profile for {s}, {s}, Lua ABI {s}; run 'moon sync --target {s}'.", .{ target, runtime, mt.runtimeAbi(), target });
+                defer allocator.free(msg);
+                try reportCheck(emitter, io, stdout, "lockfile", false, msg);
+            }
+        } else if (lf.version == 2) {
+            for (lf.packages.items) |*entry| try entries.append(allocator, entry);
+        }
 
-        if (lf.packages.items.len > 0) {
+        try rejectLegacySources(entries.items);
+        issues += try self.checkDependencies(allocator, io, emitter, stdout, "dependencies", mt.dependencies.items, entries.items, idx);
+
+        if (entries.items.len > 0) {
             var missing_artifacts: usize = 0;
-            for (lf.packages.items) |pkg| {
+            for (entries.items) |pkg| {
                 if (pkg.artifact_hash.len == 0) continue;
                 if (std.mem.eql(u8, pkg.artifact_hash, "link") or std.mem.eql(u8, pkg.artifact_hash, "path")) continue;
                 if (!(idx.has_artifact(pkg.artifact_hash) catch false)) missing_artifacts += 1;
@@ -4462,14 +4351,16 @@ pub const SyncCommand = struct {
             }
         }
 
-        const env_issues = try countEnvIssues(allocator, io);
-        if (env_issues > 0) {
-            issues += 1;
-            const msg = try std.fmt.allocPrint(allocator, ".moonstone/env has {d} issue(s); run 'moon sync'.", .{env_issues});
-            defer allocator.free(msg);
-            try reportCheck(emitter, io, stdout, "env", false, msg);
-        } else {
-            try reportCheck(emitter, io, stdout, "env", true, "ok");
+        if (moonstone.platform.target.isHost(target)) {
+            const env_issues = try countEnvIssues(allocator, io, ".moonstone/env");
+            if (env_issues > 0) {
+                issues += 1;
+                const msg = try std.fmt.allocPrint(allocator, ".moonstone/env has {d} issue(s); run 'moon sync'.", .{env_issues});
+                defer allocator.free(msg);
+                try reportCheck(emitter, io, stdout, "env", false, msg);
+            } else {
+                try reportCheck(emitter, io, stdout, "env", true, "ok");
+            }
         }
 
         if (issues > 0) {
@@ -4495,7 +4386,7 @@ pub const SyncCommand = struct {
         stdout: *std.Io.Writer,
         about: []const u8,
         deps: []const moonstone.domain.manifest.StoreDependency,
-        lf: *moonstone.domain.lockfile.LockFile,
+        entries: []const *const moonstone.domain.lockfile.LockEntry,
         idx: *moonstone.store.driver.StoreDriver,
     ) !usize {
         _ = self;
@@ -4555,7 +4446,7 @@ pub const SyncCommand = struct {
                 }
             }
 
-            const lock_entry = lf.findIgnoreCase(dep_name) orelse {
+            const lock_entry = findReplayEntry(entries, normalizedLockDependencyName(dep_name)) orelse {
                 issues += 1;
                 const msg = try std.fmt.allocPrint(allocator, "moonstone.lock is missing dependency {s}; run 'moon sync'.", .{dep_name});
                 defer allocator.free(msg);
@@ -4563,7 +4454,7 @@ pub const SyncCommand = struct {
                 continue;
             };
 
-            const constraint = if (dep.constraint.len > 0) dep.constraint else "*";
+            const constraint = normalizedLockConstraint(if (dep.constraint.len > 0) dep.constraint else "*");
             if (!moonstone.domain.semver.matches(lock_entry.version, constraint)) {
                 issues += 1;
                 const msg = try std.fmt.allocPrint(allocator, "locked dependency {s}@{s} does not satisfy {s}; run 'moon sync'.", .{ dep_name, lock_entry.version, constraint });
@@ -4912,18 +4803,21 @@ fn reportCheck(emitter: ?*ndjson.Emitter, io: std.Io, stdout: *std.Io.Writer, ab
     }
 }
 
-fn countEnvIssues(allocator: std.mem.Allocator, io: std.Io) !usize {
+fn countEnvIssues(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !usize {
     var issues: usize = 0;
-    var env_dir = std.Io.Dir.cwd().openDir(io, ".moonstone/env", .{ .iterate = true }) catch |err| {
+    var env_dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return 1;
         return err;
     };
     defer env_dir.close(io);
 
-    env_dir.access(io, "bin/lua", .{}) catch {
-        issues += 1;
-    };
-    const env_abs = std.Io.Dir.cwd().realPathFileAlloc(io, ".moonstone/env", allocator) catch try allocator.dupe(u8, ".moonstone/env");
+    const interpreter = if (builtin.os.tag == .windows) "bin/lua.exe" else "bin/lua";
+    for ([_][]const u8{ interpreter, "env.toml", "dependencies.toml" }) |required| {
+        env_dir.access(io, required, .{}) catch {
+            issues += 1;
+        };
+    }
+    const env_abs = std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch try allocator.dupe(u8, path);
     defer allocator.free(env_abs);
     issues += try countBrokenSymlinks(allocator, io, env_dir, env_abs);
     return issues;
@@ -6096,18 +5990,9 @@ test "runtime-only project can replay a fresh lock without dependencies" {
     try std.testing.expect(!lockedEntriesDependenciesMatch(&.{}, &.{ &runtime, &library }));
 }
 
-/// Atomically writes `lock` as moonstone.lock, stamped with the running
-/// Moonstone unless only that stamp would change (see `lockfile.render`).
-fn publishLock(allocator: std.mem.Allocator, io: std.Io, lock: *moonstone.domain.lockfile.LockFile) !void {
-    const previous = std.Io.Dir.cwd().readFileAlloc(io, "moonstone.lock", allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (previous) |bytes| allocator.free(bytes);
-    const bytes = try moonstone.domain.lockfile.render(allocator, lock, previous);
-    defer allocator.free(bytes);
-    var lock_file = try std.Io.Dir.cwd().createFileAtomic(io, "moonstone.lock", .{ .replace = true });
-    defer lock_file.deinit(io);
-    try lock_file.file.writeStreamingAll(io, bytes);
-    try lock_file.replace(io);
+fn rejectLegacySources(entries: []const *const moonstone.domain.lockfile.LockEntry) !void {
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.source_kind, "workspace") or std.mem.eql(u8, entry.resolver, "workspace"))
+            return error.LegacyOrbitLock;
+    }
 }

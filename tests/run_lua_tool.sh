@@ -52,4 +52,4 @@ if [[ ! -x .moonstone/env/bin/lua || ! -f "${SYNC_MARKER}" || "$(cat "${SYNC_MAR
     printf '%s\n' "${SYNC_KEY}" > "${SYNC_MARKER}"
 fi
 
-exec "${MOON_BIN}" run tool -- "$@"
+exec "${MOON_BIN}" run src/moon-tools.lua -- "$@"

@@ -152,11 +152,12 @@ abi = "5.4"
 check = "lua"
 '@ | Set-Content -NoNewline (Join-Path $project 'moonstone.toml')
 
+'-- probe' | Set-Content -NoNewline (Join-Path $project 'check.lua')
 & $moon -C $project sync --offline
 if ($LASTEXITCODE -ne 0) { throw 'moon sync failed to project the staged Windows Lua runtime' }
 if (-not (Test-Path (Join-Path $project '.moonstone/env/bin/lua.exe'))) { throw 'Windows runtime projection did not retain lua.exe' }
 if (-not (Test-Path (Join-Path $project '.moonstone/env/bin/runtime-sibling.dll'))) { throw 'Windows runtime projection did not project the sibling DLL' }
-& $moon -C $project run check
+& $moon -C $project run check.lua
 if ($LASTEXITCODE -ne 0) { throw 'projected Windows runtime could not load its sibling DLL' }
 
 $runtimeProjection = Get-Item -Force (Join-Path $project '.moonstone/env/bin/lua.exe')
@@ -192,8 +193,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows shim setup failed' }
 $environment = & $moon -C $project env --json | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $environment.lua_cpath -notmatch '\?\.dll') { throw 'Windows Lua C module projection did not use .dll paths' }
 
-& $moon -C $project run check
-if ($LASTEXITCODE -ne 0) { throw 'cmd-hosted opaque script failed' }
+& $moon -C $project run check.lua
+if ($LASTEXITCODE -ne 0) { throw 'Lua file invocation failed' }
 
 & $moon -C $project exec -- cmd /d /s /c 'exit /b 0'
 if ($LASTEXITCODE -ne 0) { throw 'projected exec failed' }

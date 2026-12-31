@@ -5,7 +5,7 @@
 # explicit exit-1-on-mismatch, which is what actually catches regressions.
 set -uo pipefail
 
-# Test: `moon exec`/`moon orbit exec`/`moon orbit run`'s bash completion
+# Test: `moon exec`/`moon -C . exec`'s bash completion
 # delegates to whatever completion is registered for the wrapped command,
 # with the moon-managed bin dir added to PATH -- exactly as typing the
 # wrapped command directly would, plus visibility into tools this project's
@@ -115,7 +115,7 @@ check "only-in-moon-env" moon exec -- only-in-moon-env
 # Past the command name: delegates to docker's own completion, words shifted.
 check "run build" moon exec -- docker ""
 check "run build" moon -C "$WORKDIR" exec -- docker ""
-check "run build" moon --orbit child exec -- docker ""
+check "run build" moon -C . exec -- docker ""
 check "--rm --name" moon exec -- docker run ""
 
 # Moon's own words are unaffected.

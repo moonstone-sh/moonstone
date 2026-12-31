@@ -30,9 +30,36 @@ def main():
             assert b'\x1b[' not in result.stdout + result.stderr, (args, result.stdout, result.stderr)
             return result.stdout.decode('utf-8')
         source = work / 'runtime.c'
-        source.write_text('#include <stdio.h>\nint main(void) { puts("fixture runtime"); return 0; }\n')
+        source.write_text(r"""
+#include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+int main(int argc, char **argv) {
+    puts("fixture runtime");
+#ifdef _WIN32
+    wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wide) return 2;
+#endif
+    for (int i = 3; i < argc; i++) {
+#ifdef _WIN32
+        char arg[1024];
+        if (!WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, arg, sizeof(arg), NULL, NULL)) return 3;
+#else
+        const char *arg = argv[i];
+#endif
+        if (!strcmp(arg, "fail")) return 17;
+        printf("arg:");
+        for (const unsigned char *p = (const unsigned char *)arg; *p; ++p) printf("%02x", *p);
+        puts("");
+    }
+    return 0;
+}
+""")
         binary = work / ('lua.exe' if WINDOWS else 'lua')
-        subprocess.run(['zig', 'cc', str(source), '-o', str(binary)], check=True)
+        subprocess.run(['zig', 'cc', str(source), *(['-lshell32'] if WINDOWS else []), '-o', str(binary)], check=True)
         archive = work / 'runtime.tar.gz'
         with tarfile.open(archive, 'w:gz') as tar:
             tar.add(binary, arcname='bin/' + binary.name)
@@ -110,11 +137,10 @@ path = "bin/''' + binary.name + '"\n')
         projected = json.loads(moon('env', '--json', cwd=project))
         assert str(project) in projected['path'], projected
         moon('init', 'child', '--name', 'native-child', '--interpreter', 'lua@5.4.123', '--no-sync', '--no-git', cwd=project)
-        moon('orbit', 'add', '--name', 'child', '--path', 'child', cwd=project)
-        rows = [json.loads(line) for line in moon('sync', '--all', '--offline', '--json', cwd=project).splitlines()]
+        rows = [json.loads(line) for line in moon('-C', 'child', 'sync', '--offline', '--json', cwd=project).splitlines()]
         assert sum(row['terminator'] for row in rows) == 1
-        assert rows[-1]['value'] == 'workspace.complete'
-        assert 'fixture runtime' in moon('--orbit', 'child', 'exec', '--', 'lua', cwd=project)
+        assert rows[-1]['value'] == 'sync.complete'
+        assert 'fixture runtime' in moon('-C', 'child', 'exec', '--', 'lua', cwd=project)
         moon('-C', str(project / 'child'), 'link')
         moon('add', 'link:native-child', '--no-sync', cwd=project)
         moon('remove', 'native-child', '--no-sync', cwd=project)

@@ -42,6 +42,7 @@ pub const Emitter = struct {
     stdout: *std.Io.Writer,
     command: []const u8,
     seq: usize = 1,
+    finished: bool = false,
     pid: i32,
     run_id: [64]u8 = undefined,
     run_id_len: usize = 0,
@@ -170,5 +171,6 @@ pub const Emitter = struct {
         try self.stdout.writeAll("\n");
         try self.stdout.flush();
         self.seq += 1;
+        self.finished = true;
     }
 };

@@ -30,7 +30,7 @@ pub const EnvCommand = struct {
             \\  --bin-runtime-names   List bin-runtime-scoped tool names (one per line), each usable with `moon exec`
             \\
             \\Environment exports are a shell-integration primitive; moon exec applies
-            \\the environment to one child process, and moon run executes a named task.
+            \\the environment to one child process, and moon run executes a project-relative Lua file.
             \\
             \\Examples:
             \\  moon env

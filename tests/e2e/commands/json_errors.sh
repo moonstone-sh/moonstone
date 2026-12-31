@@ -3,19 +3,19 @@ set -euo pipefail
 
 source "${PROJECT_ROOT}/tests/scripts/lib/assert.sh"
 
-WORKDIR="/tmp/moonstone-contract-json-errors"
-rm -rf "${WORKDIR}"
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
 mkdir -p "${WORKDIR}/project"
 cd "${WORKDIR}/project"
 
 moon init . --name json-error-contract --no-git
 moon set lua@5.4 --no-sync
 
-run_error=$(moon run missing --json 2>&1 || true)
+run_error=$(moon run --list --json unexpected.lua 2>&1 || true)
 assert_json_valid "${run_error}"
 assert_ndjson_terminator "${run_error}"
 assert_last_json_field "${run_error}" "kind" "ERROR"
-assert_last_json_field "${run_error}" "value" "error.ScriptNotFound"
+assert_last_json_field "${run_error}" "value" "InvalidScript"
 
 flag_error=$(moon add --definitely-not-a-flag --json 2>&1 || true)
 assert_json_valid "${flag_error}"

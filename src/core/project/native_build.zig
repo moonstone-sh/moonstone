@@ -165,6 +165,7 @@ pub fn buildDeclared(
     package_name: []const u8,
     package_root: []const u8,
     target: ?[]const u8,
+    env: *const std.process.Environ.Map,
 ) !BuiltModules {
     var parsed = (readManifest(allocator, io, package_root) catch |err| {
         error_context.setFmt(allocator, "Could not read the manifest of '{s}' at {s} to build its Lua C modules: {s}.", .{ package_name, package_root, @errorName(err) });
@@ -181,7 +182,7 @@ pub fn buildDeclared(
     }
     for (build_cfg.lua_cmodule) |module| {
         const source_path = switch (module.builder) {
-            .cargo => try buildCargo(allocator, io, package_name, package_root, module, target),
+            .cargo => try buildCargo(allocator, io, package_name, package_root, module, target, env),
         };
         errdefer allocator.free(source_path);
         try built.append(allocator, .{ .name = try allocator.dupe(u8, module.name), .source_path = source_path });
@@ -196,6 +197,7 @@ fn buildCargo(
     package_root: []const u8,
     module: manifest.MoonstoneToml.LuaCModuleBuild,
     target: ?[]const u8,
+    env: *const std.process.Environ.Map,
 ) ![]const u8 {
     const cargo_manifest = try std.fs.path.join(allocator, &.{ package_root, module.manifest });
     defer allocator.free(cargo_manifest);
@@ -218,37 +220,27 @@ fn buildCargo(
 
     std.debug.print("Building Lua C module {s} ({s}) with cargo{s}{s}...\n", .{ module.name, package_name, if (target != null) " for " else "", target orelse "" });
 
-    var child = process.spawnOwned(io, .{
+    const result = process.runWithOutput(allocator, io, .{
         .argv = argv.items,
         .cwd = .{ .path = package_root },
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .inherit,
-    }) catch |err| {
+        .environ_map = env,
+        .stdout_limit = .limited(256 * 1024 * 1024),
+    }, .stream_stderr) catch |err| {
         if (err == error.FileNotFound) {
             error_context.setFmt(allocator, "'{s}' builds the Lua C module '{s}' with cargo, but cargo is not on PATH. Install a Rust toolchain (https://rustup.rs) and run 'moon sync' again.", .{ package_name, module.name });
             return error.NativeBuilderNotFound;
         }
         return err;
     };
-    defer process.killTree(&child, io);
-
-    var read_buffer: [64 * 1024]u8 = undefined;
-    var reader = child.child.stdout.?.readerStreaming(io, &read_buffer);
-    const messages = try reader.interface.allocRemaining(allocator, std.Io.Limit.limited(256 * 1024 * 1024));
-    defer allocator.free(messages);
-    const term = try child.wait(io);
-
-    const succeeded = switch (term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    const succeeded = result.term == .exited and result.term.exited == 0;
     if (!succeeded) {
         error_context.setFmt(allocator, "cargo failed to build the Lua C module '{s}' of '{s}' (see cargo's output above). Command: cargo build --manifest-path {s} --lib --profile {s}{s}{s}", .{ module.name, package_name, cargo_manifest, module.profile, if (target != null) " --target " else "", if (target) |t| rustTriple(t) orelse t else "" });
         return error.NativeBuildFailed;
     }
 
-    const artifact = try findCargoArtifact(allocator, messages, module.lib) orelse {
+    const artifact = try findCargoArtifact(allocator, result.stdout, module.lib) orelse {
         error_context.setFmt(allocator, "cargo built '{s}' but reported no dynamic library for lib target '{s}' (Lua C module '{s}'). Set crate-type = [\"cdylib\"] in [lib] and check `lib` in [[build.lua_cmodule]].", .{ cargo_manifest, module.lib, module.name });
         return error.NativeBuildOutputMissing;
     };

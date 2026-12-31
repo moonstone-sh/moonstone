@@ -6,14 +6,14 @@ A Neovim plugin project scaffolded by Moonstone.
 
 ```bash
 moon sync
-moon run export  # export dist/nvim-plugin with Ballad
-moon run smoke   # run a headless Neovim setup smoke test
+moon exec -- ballad play partiture.lua  # export dist/nvim-plugin with Ballad
+nvim --headless -u tests/minimal_init.lua -c 'lua require("{{module_name}}").setup({})' -c qa
 ```
 
 `partiture.lua` defaults the Neovim package target to `{{nvim_version}}` and also honors `NVIM_VERSION`:
 
 ```bash
-NVIM_VERSION=0.13.0 moon run export
+NVIM_VERSION=0.13.0 moon exec -- ballad play partiture.lua
 ```
 
 ## Development

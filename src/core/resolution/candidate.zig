@@ -16,14 +16,6 @@ pub const Origin = union(enum) {
     path: []const u8,
     link: []const u8,
     artifact_hash: []const u8,
-    /// A declared orbit member of the current workspace. `rel_path` is
-    /// workspace-relative and never absolute -- an absolute path in resolved
-    /// state is what makes a checkout mean different things on different
-    /// machines, which is the whole problem this variant removes.
-    workspace: struct {
-        member: []const u8,
-        rel_path: []const u8,
-    },
 
     pub fn deinit(self: Origin, allocator: std.mem.Allocator) void {
         switch (self) {
@@ -39,22 +31,13 @@ pub const Origin = union(enum) {
             .path => |p| allocator.free(p),
             .link => |l| allocator.free(l),
             .artifact_hash => |h| allocator.free(h),
-            .workspace => |w| {
-                allocator.free(w.member);
-                allocator.free(w.rel_path);
-            },
         }
     }
 
-    /// Whether this origin's bytes are already on disk rather than needing
-    /// to be fetched or looked up in the content-addressed store by hash:
-    /// an explicit `path` dependency, a `moon link`ed directory, or a
-    /// resolved workspace member. These three are the only origins that can
-    /// carry the `"link"` / `"path"` / `"workspace"` artifact_hash
-    /// placeholders instead of a real hash.
+    /// Explicit local sources are read from disk without a store lookup.
     pub fn isLocalSource(self: Origin) bool {
         return switch (self) {
-            .path, .link, .workspace => true,
+            .path, .link => true,
             .moonstone_registry, .luarocks, .artifact_hash => false,
         };
     }
@@ -78,10 +61,6 @@ pub const Origin = union(enum) {
             .path => |p| .{ .path = try allocator.dupe(u8, p) },
             .link => |l| .{ .link = try allocator.dupe(u8, l) },
             .artifact_hash => |h| .{ .artifact_hash = try allocator.dupe(u8, h) },
-            .workspace => |w| .{ .workspace = .{
-                .member = try allocator.dupe(u8, w.member),
-                .rel_path = try allocator.dupe(u8, w.rel_path),
-            } },
         };
     }
 };
@@ -190,20 +169,9 @@ pub const Candidate = struct {
     }
 };
 
-/// Raw-string fallback for `Origin.isLocalSource`, for the handful of call
-/// sites that only ever have an `artifact_hash` string with no `Origin` in
-/// reach: the local store index's own row type (`store/driver.zig`'s
-/// `Candidate`, which has no origin field at all), and anywhere reasoning
-/// about a bare hash before a `Candidate` exists. Prefer `Origin.isLocalSource`
-/// whenever an `Origin` is available -- see its doc comment for what this
-/// category means. `LockEntry` replay should prefer `source_kind` instead of
-/// either of these: it carries the honest "how is this obtained" value
-/// (`"live_link"` / `"local_path"` / `"workspace"`), while `artifact_hash`
-/// there is only ever the placeholder tested here.
+/// Store rows have no Origin. Only explicit local dependencies use placeholders.
 pub fn isLocalSourceHash(hash: []const u8) bool {
-    return std.mem.eql(u8, hash, "link") or
-        std.mem.eql(u8, hash, "path") or
-        std.mem.eql(u8, hash, "workspace");
+    return std.mem.eql(u8, hash, "link") or std.mem.eql(u8, hash, "path");
 }
 
 // Compatibility shim

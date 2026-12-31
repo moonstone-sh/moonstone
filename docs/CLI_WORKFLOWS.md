@@ -1,12 +1,14 @@
 # Choosing the right command
 
+Use the [typed Lua API](LUA_API.md) to run tools, sync child projects and inspect locks from Lua.
+
 Moonstone provides three related execution interfaces:
 
 | Task | Command | Boundary |
 | --- | --- | --- |
 | Inspect or export the environment | `moon env`, `moon env --shell zsh` | Produces data or shell code; the caller decides how to consume it. |
 | Execute one command | `moon exec -- lua build.lua` | Applies the environment to one child process. Arguments after `--` belong to that process. |
-| Execute a project task | `moon run build` | Runs a named command with automatic argument forwarding; shell expressions require explicit shell mode. |
+| Execute a project task | `moon run scripts/build.lua` | Runs a Lua file relative to the project root. |
 
 `moon env` is the primitive for shell integrations. Exporting shell code does
 not change the parent shell by itself. The supported export syntaxes are Bash,
@@ -14,10 +16,9 @@ Zsh, and Fish. Current exports assign variables; they do not provide automatic
 restoration of an earlier shell environment. A shell integration that promises
 restoration or nesting must implement and verify those behaviors.
 
-`exec` remains useful inside or outside a shell integration because it makes the
-process boundary explicit. `run` keeps project task names discoverable. A command
-body containing shell-specific syntax does not become portable merely because it
-is stored in moonstone.toml.
+Use `moon run --list` to find Lua entry points. Keep orchestration in Lua
+files under the project root. When a task needs a shell, invoke it explicitly
+with `moon exec -- bash scripts/check.sh` and document the shell dependency.
 
 ## Local development links
 
@@ -100,25 +101,16 @@ explicitly. Global runtime removal has no force option that bypasses references.
 
 ## Workspace selection
 
-Keep orbit declarations for stable names and discovery; use ordinary commands
-inside them:
+Pass the project directory before the command. No registration is required.
 
 ```sh
-moon orbit add --name server --path apps/server
-moon -C . --orbit server sync --locked
-moon --orbit server exec -- lua main.lua
-moon --orbit server run test
-moon sync --all --offline
+moon -C apps/server sync --locked
+moon -C apps/server exec -- lua main.lua
+moon -C apps/server run scripts/test.lua
 ```
 
-`sync --all` preflights member paths, then synchronizes the root followed by its
-direct members in declaration order. Each keeps its own lock and environment.
-All sync flags carry through. Failure stops traversal; completed changes remain.
-There is no recursive traversal or rollback. Combining `--orbit` and `--all` is
-an error. With `--json`, project events share one sequence and a single final
-`workspace.complete` RESULT; individual member completion is a STATUS.
-`orbit add/list/remove` manage declarations; `-C PATH` addresses any
-project without declaring an orbit.
+Sync each project separately. A directory does not become a dependency
+until you add it explicitly. See [migrating Orbits](orbit-migration.md).
 
 ## Local links and store maintenance
 
@@ -200,38 +192,34 @@ platform checks that block publication and targets without native runners.
 
 ## Script arguments
 
-Plain scripts are commands, not shell expressions. Moonstone splits their fixed
-arguments using single/double quotes for grouping, then appends arguments from
-`moon run` directly. It does not expand variables, globs, pipes, or redirects.
-
-```toml
-[scripts]
-build = "lua build.lua"
-check = 'lua "scripts/check project.lua"'
-```
+Run Lua by its path from the selected project root. A path is explicit even
+when several directories contain a file named `build.lua`.
 
 ```sh
-moon run build -- --watch "two words"
+moon run src/main.lua
+moon run scripts/build.lua -- --watch "two words"
+moon -C apps/api run scripts/test.lua
+moon run --list --json
 ```
 
-`build.lua` receives `--watch` and `two words` on Windows, macOS, and Linux.
-Empty arguments, Unicode, and shell metacharacters in forwarded arguments stay
-data. Remove trailing `"$@"` or `%*` from plain scripts; Moonstone reports a
-migration error rather than forwarding them as literal arguments.
+Discovery covers `src/main.lua` and Lua files in `scripts/`. It does not
+execute the files. Check the repository before running unfamiliar code.
 
-Use an explicit shell table for a pipeline, environment expansion, or a shell
-builtin. The shell body owns argument placement:
+### Migrating from 0.12
 
-```toml
-[scripts]
-build = { shell = 'lua generate.lua && lua build.lua "$@"' }
-```
+Read old entries with `moon manifest script list --json`. Replace each call in CI,
+documentation and editor tasks before using `moon manifest script remove NAME`.
+A legacy entry is data for migration. It no longer defines a runnable task.
 
-That example is POSIX shell syntax. On Windows, shell mode runs a temporary
-batch file with delayed expansion disabled; use `%*` to place its arguments.
-Explicit shell scripts remain platform-specific. Prefer a Lua script or a
-plain command when the same declaration must run on every host.
+| Previous command in the manifest | Invocation |
+| --- | --- |
+| `dev = "lua src/main.lua"` | `moon run src/main.lua` |
+| `test = "lua tests/run.lua"` | `moon run tests/run.lua` |
+| `format = "stylua ."` | `moon exec -- stylua .` |
+| `package = "ballad play partiture.lua"` | `moon exec -- ballad play partiture.lua` |
 
-Quotes in a plain command only group text. Backslashes remain path data except
-when escaping a quote or unquoted whitespace; single-quoted Windows paths keep
-backslashes literally. Forwarded arguments are never parsed again by Moonstone.
+Use Lua's `arg` table for input. For a compound shell task, keep the
+platform-specific code in an explicit file and call its interpreter with
+`moon exec -- sh scripts/build.sh` while migrating. Do not concatenate
+untrusted arguments into a shell string. A project using an external host
+such as Neovim must launch that host for checks requiring its APIs.

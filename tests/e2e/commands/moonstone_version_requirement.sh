@@ -52,7 +52,7 @@ moon registry remove mirror >/dev/null
 set_requirement '">=99.0"'
 expected="Error: project 'version-contract' requires Moonstone >=99.0 ([package].moonstone in moonstone.toml), but this is Moonstone ${RUNNING}."
 cd subdir
-for command in "list" "sync" "run dev" "add inspect --no-sync"; do
+for command in "list" "sync" "run scripts/dev.lua" "add inspect --no-sync"; do
     # shellcheck disable=SC2086
     expect_failure "${WORKDIR}/out.txt" moon ${command}
     assert_contains "$(cat "${WORKDIR}/out.txt")" "${expected}" "moon ${command} names the requirement"

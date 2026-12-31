@@ -28,9 +28,6 @@ version = "0.1.0"
 name = "lua"
 version = "5.4.7"
 
-[[orbits.member]]
-name = "child"
-path = "child"
 EOF
 
 cat <<EOF > child/moonstone.toml
@@ -45,8 +42,6 @@ version = "0.1.0"
 name = "lua"
 version = "5.4.7"
 
-[scripts]
-hello = "lua hello.lua"
 EOF
 
 cat <<EOF > child/hello.lua
@@ -62,41 +57,42 @@ child
 EOF
 
 # Sync child explicitly
-"$MOON_BIN" --orbit child sync
+"$MOON_BIN" -C child registry add moonstone "$MOONSTONE_REGISTRY_PATH" >/dev/null
+"$MOON_BIN" -C child sync
 
 # 1. Orbit exec runs inside child env
-echo "Testing --orbit runs exec inside child env..."
-OUTPUT=$("$MOON_BIN" --orbit child exec -- lua -e 'print("orbit:" .. _VERSION)')
+echo "Testing -C runs exec inside child env..."
+OUTPUT=$("$MOON_BIN" -C child exec -- lua -e 'print("orbit:" .. _VERSION)')
 if [[ "$OUTPUT" != *"orbit:Lua 5.4"* ]]; then
     echo "Fail: Expected orbit:Lua 5.4, got $OUTPUT"
     exit 1
 fi
 
 # 2. Orbit run executes child script
-echo "Testing orbit run executes child script..."
-OUTPUT=$("$MOON_BIN" --orbit child run hello)
+echo "Testing directory run executes child script..."
+OUTPUT=$("$MOON_BIN" -C child run hello.lua)
 if [[ "$OUTPUT" != *"hello from child"* ]]; then
     echo "Fail: Expected hello from child, got $OUTPUT"
     exit 1
 fi
 
 # 3. Orbit exec does not use root cwd
-echo "Testing --orbit does exec not use root cwd..."
-OUTPUT=$("$MOON_BIN" --orbit child exec -- lua -e 'local f=io.open("file.txt"); print(f:read("*a"))')
+echo "Testing -C does exec not use root cwd..."
+OUTPUT=$("$MOON_BIN" -C child exec -- lua -e 'local f=io.open("file.txt"); print(f:read("*a"))')
 if [[ "$OUTPUT" != *"child"* ]]; then
     echo "Fail: Expected child, got $OUTPUT"
     exit 1
 fi
 
-# Only declared names select orbits; arbitrary paths use -C.
-if "$MOON_BIN" --orbit ./child exec -- lua -e 'print("ok")' >/dev/null 2>&1; then
+# A retired selector must fail even when the child is declared.
+if "$MOON_BIN" --orbit=child exec -- lua -e 'print("ok")' >/dev/null 2>&1; then
     echo "Unexpected path alias accepted as an orbit name" >&2; exit 1
 fi
 
 # 5. Direct `orbit exec` without `--` now fails: `--` is a mandatory separator.
-echo "Testing --orbit without exec -- fails..."
-if OUTPUT=$("$MOON_BIN" --orbit child exec lua -e 'print("no-dash-dash-ok")' 2>&1); then
-    echo "Fail: Expected --orbit without exec -- to fail, got success: $OUTPUT"
+echo "Testing -C without exec -- fails..."
+if OUTPUT=$("$MOON_BIN" -C child exec lua -e 'print("no-dash-dash-ok")' 2>&1); then
+    echo "Fail: Expected -C without exec -- to fail, got success: $OUTPUT"
     exit 1
 fi
 if [[ "$OUTPUT" != *"--"* ]]; then
@@ -106,7 +102,7 @@ fi
 
 # 6. Unknown orbit fails clearly
 echo "Testing unknown orbit..."
-if "$MOON_BIN" --orbit does-not-exist run hello >/dev/null 2>&1; then
+if "$MOON_BIN" -C does-not-exist run hello.lua >/dev/null 2>&1; then
     echo "Fail: Expected unknown orbit to fail"
     exit 1
 fi
@@ -114,7 +110,7 @@ fi
 # 7. Cwd restoration
 echo "Testing cwd restoration..."
 # After an orbit command fails, another root-relative operation should still work from the original root cwd.
-"$MOON_BIN" --orbit does-not-exist run hello >/dev/null 2>&1 || true
+"$MOON_BIN" -C does-not-exist run hello.lua >/dev/null 2>&1 || true
 # We should still be in $PROJECT_DIR
 if [ ! -f "moonstone.toml" ] || [ ! -f "file.txt" ]; then
     echo "Fail: CWD was not restored after failure!"

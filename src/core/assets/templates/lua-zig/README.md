@@ -6,7 +6,8 @@ A Moonstone Lua app with a Zig-powered Lua Zig module.
 
 ```bash
 moon sync
-moon run dev
+moon exec -- zig build install-zig
+moon run src/main.lua
 ```
 
 The template demonstrates:

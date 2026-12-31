@@ -1,35 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+export PATH="$PROJECT_ROOT/zig-out/bin:$PATH"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/project"
+cd "$work/project"
+moon init . --empty --name run-test --no-git --no-sync
+test -z "$(moon run --list)"
+mkdir -p scripts/nested src
+touch scripts/z.lua scripts/nested/a.lua scripts/not.txt src/main.lua src/helper.lua
+echo 'error("outside")' > ../outside.lua
+ln -s ../../outside.lua scripts/escape.lua
+cat >>moonstone.toml <<'TOML'
 
-# Test: moon run command
-# - Defines scripts in moonstone.toml
-# - Verifies execution of scripts via moon run
-
-if [[ -z "${MOONSTONE_HOME:-}" ]]; then
-    source "${PROJECT_ROOT}/tests/scripts/install_synthetic.sh"
-fi
-
-WORKDIR="/tmp/moonstone-test-run"
-rm -rf "${WORKDIR}"
-mkdir -p "${WORKDIR}"
-cd "${WORKDIR}"
-
-moon init . --name "run-test"
-moon set lua@5.4
-
-# Add scripts under [scripts]: `moon init` no longer leaves it as the
-# manifest's last table (a [[registries]] entry follows it).
-cat > /tmp/moonstone-test-run-scripts.toml << 'EOF'
-hello = "echo 'Hello from Moonstone script'"
-test_lua = "lua -e 'print(\"Lua execution works\")'"
-EOF
-awk 'FNR==NR { extra = extra $0 "\n"; next } { print } /^\[scripts\]$/ { printf "%s", extra }' \
-  /tmp/moonstone-test-run-scripts.toml moonstone.toml > moonstone.toml.new && mv moonstone.toml.new moonstone.toml
-
-echo "━━━ run simple script ━━━"
-moon run hello | grep "Hello from Moonstone script"
-
-echo "━━━ run lua script ━━━"
-moon run test_lua | grep "Lua execution works"
-
-echo "━━━ ✓ moon run test passed ━━━"
+[scripts]
+old = "touch ran"
+shell = { shell = "touch ran" }
+TOML
+expected=$(printf '%s\n' scripts/nested/a.lua scripts/z.lua src/main.lua)
+test "$(moon run --list)" = "$expected"
+moon run --list --json | python3 -c '
+import sys, json
+events = [json.loads(line) for line in sys.stdin]
+assert [event["kind"] for event in events] == ["START", "RESULT"]
+assert events[-1]["terminator"]
+assert events[-1]["data"]["scripts"] == sys.argv[1].splitlines()
+' "$expected"
+for task in old shell; do
+    if moon run "$task" >message 2>&1; then exit 1; fi
+    grep -q 'moon exec' message
+done
+test ! -e ran
+for file in missing.lua ../outside.lua "$PWD/src/main.lua" scripts/escape.lua; do
+    if moon run "$file" >message 2>&1; then exit 1; fi
+    grep -q 'project' message
+done
+if moon run --list src/main.lua; then exit 1; fi
+echo 'PASS: discovery, migration guidance and path containment'

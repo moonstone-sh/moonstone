@@ -111,8 +111,7 @@ pub const remove_command = struct {
             defer project_root.deinit(allocator);
         }
 
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
+        const emitter = if (self.json) ctx.events(name) else null;
 
         if (self.global) {
             var link_count: usize = 0;
@@ -203,15 +202,14 @@ pub const remove_command = struct {
             const serialized_manifest = try moonstone.project.manifest_editor.commit(allocator, io, &mt);
             defer allocator.free(serialized_manifest);
 
+            if (!self.no_sync) {
+                const install = @import("sync.zig").sync_command{ .json = self.json };
+                try install.run(ctx);
+            }
             if (emitter) |e| {
                 try e.terminate(io, name, "ok", .{ .removed = removed_list.items, .env_regenerated = !self.no_sync });
             } else {
                 try stdout.print("Removed {d} dependencies from {s}.\n", .{ removed_count, toml_path });
-            }
-
-            if (!self.no_sync) {
-                const install = @import("sync.zig").sync_command{ .json = self.json };
-                try install.run(ctx);
             }
         } else {
             if (emitter) |e| {

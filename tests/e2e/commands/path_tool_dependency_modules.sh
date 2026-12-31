@@ -88,11 +88,6 @@ mkdir -p "${APP}"
 (cd "${APP}" && "${MOON_BIN}" set lua@5.4.7 --no-sync)
 (cd "${APP}" && "${MOON_BIN}" registry add local "file://${REGISTRY}")
 (cd "${APP}" && "${MOON_BIN}" add "path:${TOOL}" --tool --no-sync)
-cat >> "${APP}/moonstone.toml" <<'EOF'
-
-[scripts]
-greet = "greeter"
-EOF
 (cd "${APP}" && "${MOON_BIN}" sync --jobs 1)
 
 [[ ! -e "${TOOL}/.moonstone" ]] || fail "the tool checkout must stay unsynced for this test"
@@ -103,7 +98,8 @@ check() {
     local how="$1" output="$2"
     [[ "$(printf "%s\n" "${output}" | tail -n 1)" == "hello from scoped_lib" ]] || fail "${how}: unexpected output: ${output}"
 }
-check "moon run" "$(cd "${APP}" && "${MOON_BIN}" run greet 2>&1)"
+echo 'assert(os.execute("moon exec -- greeter"))' > "${APP}/greet.lua"
+check "moon run" "$(cd "${APP}" && PATH="${MOON_BIN%/*}:$PATH" "${MOON_BIN}" run greet.lua 2>&1)"
 check "moon exec" "$(cd "${APP}" && "${MOON_BIN}" exec -- greeter 2>&1)"
 check "plain launcher" "$(cd "${WORKDIR}" && env -u LUA_PATH -u LUA_CPATH "${APP}/.moonstone/env/bin/greeter" 2>&1)"
 

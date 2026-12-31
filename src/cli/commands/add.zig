@@ -148,6 +148,7 @@ fn appendRegistryCompletions(allocator: std.mem.Allocator, payload: []const u8, 
 /// Command-specific data passed through WorkerContext.cmd_data.
 const AddWorkData = struct {
     cmd: add_command,
+    backend: ?progress_runtime.ProgressBackend = null,
     ctx: *router.Context,
     error_detail: ?@import("command.zig").CliErrorDetail = null,
 };
@@ -156,7 +157,10 @@ const AddWorkData = struct {
 /// sending progress events through the queue.
 fn addWorker(wctx: *progress_runtime.WorkerContext) anyerror!void {
     const data: *AddWorkData = @ptrCast(@alignCast(wctx.cmd_data orelse return error.WorkerMissingData));
-    data.cmd.runImpl(data.ctx, .{ .queue = wctx }) catch |err| {
+    const previous = data.ctx.cancellation;
+    data.ctx.cancellation = wctx.cancel;
+    defer data.ctx.cancellation = previous;
+    data.cmd.runImpl(data.ctx, data.backend orelse .{ .queue = wctx }) catch |err| {
         if (data.ctx.error_detail) |detail| {
             data.error_detail = detail;
             data.ctx.error_detail = null;
@@ -329,23 +333,25 @@ pub const add_command = struct {
                 return error.InvalidOutputMode;
             }
         }
-        if (self.json) {
-            return self.runImpl(ctx, .{ .direct = ctx.stdout });
-        }
-
-        if (self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "plain")) {
-            return self.runImpl(ctx, .{ .direct = ctx.stderr });
-        }
-
-        const force_fancy = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "fancy");
-        if (!force_fancy and (ctx.env.get("CI") != null or ctx.env.get("MOONSTONE_NO_PROGRESS") != null)) {
-            return self.runImpl(ctx, .{ .direct = ctx.stderr });
-        }
-
-        var data = AddWorkData{ .cmd = self, .ctx = ctx };
-        progress_runtime.runWithProgress(ctx.io, ctx.stderr, ctx.allocator, ctx.env, addWorker, &data) catch |err| {
-            if (data.error_detail) |detail| {
-                ctx.error_detail = detail;
+        const forced = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "fancy");
+        const plain = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "plain");
+        const show_ui = !self.json and !plain and (forced or (ctx.env.get("CI") == null and ctx.env.get("MOONSTONE_NO_PROGRESS") == null));
+        var data = AddWorkData{ .cmd = self, .ctx = ctx, .backend = if (show_ui) null else .{ .direct = if (self.json) ctx.stdout else ctx.stderr } };
+        ctx.sync_stage = "add";
+        ctx.published_count = 0;
+        progress_runtime.runWorker(ctx.io, ctx.stderr, ctx.allocator, ctx.env, addWorker, &data, show_ui) catch |err| {
+            if (data.error_detail) |detail| ctx.error_detail = detail;
+            if (err == error.Cancelled or err == error.Canceled) {
+                if (self.json) {
+                    const events = ctx.events(name);
+                    if (!events.finished) try events.fail(ctx.io, name, "error.Cancelled", .{
+                        .error_name = "Cancelled",
+                        .stage = ctx.sync_stage,
+                        .published = ctx.published_count,
+                        .retry = "Check moonstone.toml before retrying moon add.",
+                    });
+                }
+                return error.Cancelled;
             }
             return err;
         };
@@ -374,8 +380,7 @@ pub const add_command = struct {
         const project_root = try moonstone.project.discovery.enterRoot(allocator, io, ".");
         defer project_root.deinit(allocator);
 
-        var emitter_obj = if (self.json) @import("ndjson.zig").Emitter.init(allocator, stdout, name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
+        const emitter = if (self.json) ctx.events(name) else null;
 
         const toml_path = "moonstone.toml";
         const lock_path = "moonstone.lock";
@@ -899,12 +904,6 @@ pub const add_command = struct {
                         kinds_len += 1;
                     },
                     .artifact_hash => {},
-                    // A workspace member is located by the orbit declaration,
-                    // not by any resolver kind in this list. There is nothing
-                    // to add to the fallback order: if the name still names a
-                    // member at resolve time it resolves locally, and if it
-                    // does not, the ordinary kinds below apply.
-                    .workspace => {},
                 }
             }
 
@@ -1072,7 +1071,6 @@ pub const add_command = struct {
                     .link => "link",
                     .path => "path",
                     .artifact_hash => "store",
-                    .workspace => "workspace",
                 }),
                 .source = if (store_source.len > 0) try allocator.dupe(u8, store_source) else switch (resolved.origin) {
                     .moonstone_registry => if (resolved.source.len > 0) try allocator.dupe(u8, resolved.source) else if (resolved.registry_url) |url| try allocator.dupe(u8, url) else &.{},
@@ -1082,7 +1080,6 @@ pub const add_command = struct {
                     .artifact_hash => &.{},
                     // Workspace-RELATIVE, never absolute: the lock must mean
                     // the same thing in every checkout of this repository.
-                    .workspace => |w| try allocator.dupe(u8, w.rel_path),
                 },
                 .source_kind = if (store_source_kind.len > 0) try allocator.dupe(u8, store_source_kind) else &.{},
                 .source_payload = if (store_source_payload.len > 0) try allocator.dupe(u8, store_source_payload) else &.{},
@@ -1103,8 +1100,11 @@ pub const add_command = struct {
         }
         profiler.spanCount("add.materialize", profile_span, "packages", solution.count());
 
+        try ctx.checkCancellation();
         var restore_project_files = false;
-        errdefer if (restore_project_files) {
+        errdefer if (restore_project_files and ctx.published_count == 0) {
+            const previous_protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(previous_protection);
             moonstone.project.manifest_editor.commitSource(io, original_toml) catch {};
             if (original_lock) |bytes| {
                 if (std.Io.Dir.cwd().createFileAtomic(io, lock_path, .{ .replace = true })) |atomic_file| {

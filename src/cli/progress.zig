@@ -2078,7 +2078,7 @@ pub fn runWithoutProgress(
     return runWorker(io, writer, allocator, env, work_fn, cmd_data, false);
 }
 
-fn runWorker(
+pub fn runWorker(
     io: std.Io,
     progress_writer: *std.Io.Writer,
     allocator: std.mem.Allocator,
@@ -2136,7 +2136,8 @@ fn runWorker(
             }
             switch (event) {
                 .done => {
-                    if (cancel.load(.acquire)) return error.Cancelled;
+                    // Once the worker finished successfully, a late signal
+                    // must not contradict an already published RESULT.
                     if (is_tty) {
                         const counts = ui.packageCounts();
                         if (counts.total() > 0) {
