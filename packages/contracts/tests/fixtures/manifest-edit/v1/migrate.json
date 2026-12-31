@@ -1,0 +1,18 @@
+{
+  "contract": "moonstone:manifest-edit:v1",
+  "expected_revision": "b3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "operations": [
+    {
+      "kind": "set_runtime",
+      "runtime": {
+        "name": "lua",
+        "version": "5.4",
+        "abi": "5.4"
+      }
+    },
+    {
+      "kind": "remove_script",
+      "name": "old-build"
+    }
+  ]
+}

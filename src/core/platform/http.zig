@@ -60,6 +60,8 @@ fn doFetch(
     progress_ctx: ?*anyopaque,
     cancellation_flag: ?*const std.atomic.Value(bool),
 ) anyerror!FetchResponse {
+    // A pre-cancelled request must never race the idle timer or start work.
+    if (isCancellationRequested(cancellation_flag)) return error.Cancelled;
     return idle.run(FetchResponse, client.io, timeout_ms, fetchUntilIdle, .{
         allocator, client, url, extra_headers, timeout_ms, on_progress, progress_ctx, cancellation_flag,
     }, error.HttpIdleTimeout);

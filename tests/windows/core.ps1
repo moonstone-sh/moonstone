@@ -147,17 +147,15 @@ kind = "script"
 name = "lua"
 version = "5.4.9"
 abi = "5.4"
-
-[scripts]
-check = "lua"
 '@ | Set-Content -NoNewline (Join-Path $project 'moonstone.toml')
 
-'-- probe' | Set-Content -NoNewline (Join-Path $project 'check.lua')
+New-Item -ItemType Directory -Force (Join-Path $project 'scripts') | Out-Null
+'-- probe' | Set-Content -NoNewline (Join-Path $project 'scripts/check.lua')
 & $moon -C $project sync --offline
 if ($LASTEXITCODE -ne 0) { throw 'moon sync failed to project the staged Windows Lua runtime' }
 if (-not (Test-Path (Join-Path $project '.moonstone/env/bin/lua.exe'))) { throw 'Windows runtime projection did not retain lua.exe' }
 if (-not (Test-Path (Join-Path $project '.moonstone/env/bin/runtime-sibling.dll'))) { throw 'Windows runtime projection did not project the sibling DLL' }
-& $moon -C $project run check.lua
+& $moon -C $project run scripts/check.lua
 if ($LASTEXITCODE -ne 0) { throw 'projected Windows runtime could not load its sibling DLL' }
 
 $runtimeProjection = Get-Item -Force (Join-Path $project '.moonstone/env/bin/lua.exe')
@@ -168,8 +166,13 @@ if (($runtimeProjection.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 
 $manifest = & $moon -C $project manifest export --json | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $manifest.manifest.project.name -ne 'windows-core') { throw 'manifest export through -C failed' }
 
-$scripts = & $moon "--directory=$project" manifest script list --json | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $scripts.scripts[0].name -ne 'check') { throw 'script inspection through --directory failed' }
+$discovery = & $moon "--directory=$project" run --list --json
+if ($LASTEXITCODE -ne 0) { throw 'Lua file discovery through --directory failed' }
+$events = @($discovery | ForEach-Object { $_ | ConvertFrom-Json })
+$results = @($events | Where-Object { $_.terminator })
+if ($results.Count -ne 1 -or $results[0].kind -ne 'RESULT' -or $results[0].data.scripts -notcontains 'scripts/check.lua') {
+    throw 'moon run --list did not report the project Lua file'
+}
 
 & $moon -C $project env --json | ConvertFrom-Json | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'environment projection failed' }
@@ -193,7 +196,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows shim setup failed' }
 $environment = & $moon -C $project env --json | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $environment.lua_cpath -notmatch '\?\.dll') { throw 'Windows Lua C module projection did not use .dll paths' }
 
-& $moon -C $project run check.lua
+& $moon -C $project run scripts/check.lua
 if ($LASTEXITCODE -ne 0) { throw 'Lua file invocation failed' }
 
 & $moon -C $project exec -- cmd /d /s /c 'exit /b 0'

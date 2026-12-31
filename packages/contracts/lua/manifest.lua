@@ -12,6 +12,8 @@
 ---@class MoonstoneScriptV1
 ---@field name string
 ---@field command string
+---@field shell? boolean
+---@field platform? string|nil
 
 ---@class MoonstoneManifestTidyV1
 ---@field scripts '"lexicographic"'|'"preserve"'

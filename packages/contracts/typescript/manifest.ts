@@ -47,6 +47,8 @@ export const dependencySchema = v.strictObject({
 export const scriptSchema = v.strictObject({
   name: nonEmptyString,
   command: nonEmptyString,
+  shell: v.optional(v.boolean()),
+  platform: v.optional(nullableString),
 });
 
 export const manifestTidySchema = v.strictObject({
@@ -102,7 +104,6 @@ export const manifestEditRegistrySchema = v.strictObject({
 });
 
 export const manifestOperationSchema = v.union([
-  v.strictObject({ kind: v.literal('set_script'), name: nonEmptyString, command: nonEmptyString }),
   v.strictObject({ kind: v.literal('remove_script'), name: nonEmptyString }),
   v.strictObject({ kind: v.literal('set_runtime'), runtime: runtimeSchema }),
   v.strictObject({ kind: v.literal('set_dependency'), dependency: manifestEditDependencySchema }),

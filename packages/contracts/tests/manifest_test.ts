@@ -33,10 +33,13 @@ test('manifest export fixture satisfies schema and Valibot', () => {
 });
 
 test('manifest edit fixtures satisfy schemas and Valibot', () => {
-  const editFixture = json('./fixtures/manifest-edit/v1/set-script.json');
+  const editFixture = json('./fixtures/manifest-edit/v1/migrate.json');
   assertSchema('../schema/manifest-edit-v1.json', editFixture);
   const edit = parseManifestEdit(editFixture);
   assert.equal(edit.operations.length, 2);
+  const retired = { ...edit, operations: [{ kind: 'set_script', name: 'build', command: 'zig build' }] };
+  assert.throws(() => parseManifestEdit(retired));
+  assert.throws(() => assertSchema('../schema/manifest-edit-v1.json', retired));
   assert.throws(() => parseManifestEdit({ ...edit, expected_revision: 'not-a-revision' }));
 
   const resultFixture = json('./fixtures/manifest-edit-result/v1/applied.json');

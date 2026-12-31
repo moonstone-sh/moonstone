@@ -64,7 +64,8 @@ fn writeManifest(manifest: *const manifest_mod.MoonstoneToml, writer: anytype) !
     }
     try writer.writeAll("],\"registries\":[");
     try writeRegistries(manifest, writer);
-    try writer.writeAll("]");
+    // Manifest v1 requires this key even though membership has been retired.
+    try writer.writeAll("],\"orbits\":[]");
 }
 
 fn writeRegistries(manifest: *const manifest_mod.MoonstoneToml, writer: anytype) !void {
@@ -148,6 +149,7 @@ test "manifest export uses a stable semantic envelope" {
     try output.writer.flush();
 
     const json = output.writer.buffer[0..output.writer.end];
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"orbits\":[]") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"contract\":\"moonstone:manifest:v1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"platform\":\"posix\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"readme\":\"REGISTRY_README.md\",\"moonstone\":\">=0.11\"}") != null);
