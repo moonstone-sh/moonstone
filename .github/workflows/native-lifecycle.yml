@@ -79,6 +79,12 @@ jobs:
       - run: zig build
       - run: python tests/platform/lock_replay.py --author portable-project
       - run: python tests/platform/lock_replay.py --consume portable-project --expect x86_64-linux-gnu
+      - name: Check deferred edits and stale projections
+        run: |
+          export PATH="$PWD/zig-out/bin:$PATH"
+          bash tests/e2e/commands/deferred_dependencies.sh
+          moon init "$RUNNER_TEMP/jit" --name jit --no-git --interpreter luajit@2.1
+          bash tests/e2e/commands/sync_check_projection.sh
       - uses: actions/upload-artifact@v4
         with:
           name: portable-project

@@ -36,6 +36,14 @@ Use a fresh Moonstone home in at least one job to exercise downloads and source 
 - `moon sync --check` checks the selected profile's dependencies and local artifact inventory. Host checks also inspect the projected environment. With a foreign `--target`, an uncached artifact is a check failure even if another machine can download it.
 - Released v0.12.0 checked artifacts from every profile and ignored the requested target during `--check`. It could reject a healthy host after locked replay or accept an absent foreign profile. The fix in this checkout scopes checks to the requested v3 profile. On older clients, use explicit locked replay in each runner as the release gate.
 
+## Refreshing the host environment
+
+Newly solved v3 profiles include an optional `requirements_hash` of the direct dependency declarations, independent of declaration order. It lets a clean checkout detect removals even when the lock still contains every remaining dependency. After changing the declarations, run `moon sync` to resolve the active profile before trying `--locked`. Older profiles keep their previous replay checks and gain the field when resolved again.
+
+On the host, `moon sync --check --offline` compares the projected profile and direct requirements with the active lock profile and manifest. A dependency added or removed with `--no-sync` can leave working links to an older set of packages. Run `moon sync` to apply the changes. Adding a profile for another target leaves the host check unaffected.
+
+Environments created before Moonstone recorded the profile revision need a one-time refresh. With a current v3 lock and cached artifacts, run `moon sync --locked --offline` and then `moon sync --check --offline`. For an older lock format, run `moon sync` to migrate it. The check itself never updates the environment.
+
 ## Limits observed in practice
 
 - A Lua 5.4 project resolved Lua 5.4.9 for both `aarch64-macos` and `x86_64-linux-gnu`. Locked replay in a second home preserved both profiles and left the lock byte-for-byte unchanged.

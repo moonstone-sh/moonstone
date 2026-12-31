@@ -36,7 +36,7 @@ pub const remove_command = struct {
             \\  --runtime    Remove a custom installed runtime (requires --global)
             \\  --target <t> Select a runtime target to remove (requires --global)
             \\  --dev        Remove from dev-dependencies
-            \\  --no-sync Do not run moon sync
+            \\  --no-sync    Edit only moonstone.toml, leaving the lock and environment unchanged
             \\  --json       Emit newline-delimited JSON events
             \\
         , .{});
@@ -209,7 +209,9 @@ pub const remove_command = struct {
             if (emitter) |e| {
                 try e.terminate(io, name, "ok", .{ .removed = removed_list.items, .env_regenerated = !self.no_sync });
             } else {
-                try stdout.print("Removed {d} dependencies from {s}.\n", .{ removed_count, toml_path });
+                const noun = if (removed_count == 1) "dependency" else "dependencies";
+                try stdout.print("Removed {d} {s} from {s}.\n", .{ removed_count, noun, toml_path });
+                if (self.no_sync) try stdout.print("Run `moon sync` to update the lock and environment.\n", .{});
             }
         } else {
             if (emitter) |e| {

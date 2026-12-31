@@ -2605,7 +2605,10 @@ pub const SyncCommand = struct {
         }
 
         const lock_runtime_matches = lockedEntriesRuntimeMatch(replay_entries.items, rt_res.name, rt_res.version, active_lua_abi);
-        const lock_deps_match = lockedEntriesDependenciesMatch(mt.dependencies.items, replay_entries.items);
+        const requirements = try requirementsHash(allocator, mt.dependencies.items);
+        defer allocator.free(requirements);
+        const lock_deps_match = (selected_profile == null or profileRequirementsMatch(selected_profile.?, requirements)) and
+            lockedEntriesDependenciesMatch(mt.dependencies.items, replay_entries.items);
         const lock_target_state = lockReplayEntriesTargetState(replay_entries.items, lock_target);
         if (self.locked) {
             if (existing_lock.version == 3 and selected_profile == null) {
@@ -4139,6 +4142,7 @@ pub const SyncCommand = struct {
                 .target = try allocator.dupe(u8, lock_target),
                 .runtime = try allocator.dupe(u8, rt_res.name),
                 .lua_abi = try allocator.dupe(u8, active_lua_abi),
+                .requirements_hash = try allocator.dupe(u8, requirements),
                 .packages = try profile_refs.toOwnedSlice(allocator),
                 .edges = &.{},
             });
@@ -4223,6 +4227,9 @@ pub const SyncCommand = struct {
                 .kind = mt.package.kind.as_string(),
                 .description = mt.package.description,
             });
+            const projected = findLockedRuntimeProfile(&next_lock, lock_target, rt_res.name, mt.runtimeName(), active_lua_abi) orelse return error.LockfileOutOfSync;
+            const revision = try projectionRevision(allocator, projected, &mt);
+            try root.writeFile(io, .{ .sub_path = publication.staged ++ "/profile.revision", .data = &revision });
             if (try countEnvIssues(allocator, io, publication.staged, ctx) != 0) {
                 ctx.error_detail = .{ .message = .{ .msg = "The staged environment has missing files or broken links. The previous environment was preserved. Run 'moon doctor' to inspect the store." } };
                 return error.InvalidStagedEnvironment;
@@ -4317,9 +4324,17 @@ pub const SyncCommand = struct {
         moonstone.platform.target.validate(target) catch return error.UnsupportedTarget;
         var entries = std.ArrayList(*const moonstone.domain.lockfile.LockEntry).empty;
         defer entries.deinit(allocator);
+        var active_profile: ?*const moonstone.domain.resolution_profile.ResolutionProfile = null;
         if (lf.version == 3 and issues == 0) {
             const runtime = moonstone.domain.package_spec.canonicalOfficialRuntime(mt.runtimeName());
             if (findLockedRuntimeProfile(&lf, target, runtime, mt.runtimeName(), mt.runtimeAbi())) |profile| {
+                active_profile = profile;
+                const requirements = try requirementsHash(allocator, mt.dependencies.items);
+                defer allocator.free(requirements);
+                if (!profileRequirementsMatch(profile, requirements)) {
+                    issues += 1;
+                    try reportCheck(emitter, io, stdout, "lockfile", false, "The selected lock profile has different direct requirements. Run 'moon sync'.");
+                }
                 for (profile.packages) |reference| {
                     const entry = lf.findRealization(reference.realization_hash) orelse return error.LockfileOutOfSync;
                     try entries.append(allocator, entry);
@@ -4361,6 +4376,9 @@ pub const SyncCommand = struct {
                 const msg = try std.fmt.allocPrint(allocator, ".moonstone/env has {d} issue(s); run 'moon sync'.", .{env_issues});
                 defer allocator.free(msg);
                 try reportCheck(emitter, io, stdout, "env", false, msg);
+            } else if (active_profile == null or !try projectionMatches(allocator, io, active_profile.?, mt)) {
+                issues += 1;
+                try reportCheck(emitter, io, stdout, "env", false, ".moonstone/env does not match the active lock profile; run 'moon sync'.");
             } else {
                 try reportCheck(emitter, io, stdout, "env", true, "ok");
             }
@@ -4699,7 +4717,13 @@ fn lockedEntriesDependenciesMatch(
     };
     for (deps) |dep| {
         if (dep.resolver) |resolver| {
-            if (std.mem.eql(u8, resolver, "link") or std.mem.eql(u8, resolver, "path") or std.mem.eql(u8, resolver, "artifact")) continue;
+            if (std.mem.eql(u8, resolver, "path")) {
+                // A named path is a required realization even though its
+                // constraint is a locator, not a semver range.
+                if (dep.name.len > 0 and findReplayEntry(entries, dep.name) == null) return false;
+                continue;
+            }
+            if (std.mem.eql(u8, resolver, "link") or std.mem.eql(u8, resolver, "artifact")) continue;
         }
         const entry = findReplayEntry(entries, normalizedLockDependencyName(dep.name)) orelse return false;
         const constraint = normalizedLockConstraint(if (dep.constraint.len > 0) dep.constraint else "*");
@@ -4804,6 +4828,90 @@ fn reportCheck(emitter: ?*ndjson.Emitter, io: std.Io, stdout: *std.Io.Writer, ab
     } else {
         try stdout.print("[{s}] {s}: {s}\n", .{ if (ok) "OK" else "FAIL", about, message });
     }
+}
+
+fn compareLines(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+// Older v3 profiles have no direct root inventory. Keep their existing
+// replay rules until a solve replaces that specific profile.
+fn profileRequirementsMatch(profile: *const moonstone.domain.resolution_profile.ResolutionProfile, requirements: []const u8) bool {
+    const expected = profile.requirements_hash orelse return true;
+    return std.mem.eql(u8, expected, requirements);
+}
+
+// Hash the declared strings before resolving local paths. Use an explicit
+// wire shape so unrelated changes to StoreDependency cannot alter v1.
+fn requirementsHash(allocator: std.mem.Allocator, deps: []const moonstone.domain.manifest.StoreDependency) ![]u8 {
+    var lines = std.ArrayList([]const u8).empty;
+    defer {
+        for (lines.items) |line| allocator.free(line);
+        lines.deinit(allocator);
+    }
+    try lines.ensureTotalCapacity(allocator, deps.len);
+    for (deps) |dep| {
+        lines.appendAssumeCapacity(try std.json.Stringify.valueAlloc(allocator, .{
+            .name = dep.name,
+            .constraint = dep.constraint,
+            .resolver = dep.resolver,
+            .registry = dep.registry,
+            .role = @tagName(dep.role),
+            .optional = dep.optional,
+        }, .{}));
+    }
+    std.mem.sort([]const u8, lines.items, {}, compareLines);
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update("moonstone:requirements:v1\n");
+    for (lines.items) |line| {
+        hasher.update(line);
+        hasher.update("\n");
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.allocPrint(allocator, "b3:{s}", .{std.fmt.bytesToHex(digest, .lower)});
+}
+
+// A lock may contain multiple targets. Only the selected profile determines
+// the host projection. Realization hashes include sources, versions and roles.
+fn projectionRevision(allocator: std.mem.Allocator, profile: *const moonstone.domain.resolution_profile.ResolutionProfile, mt: *const moonstone.domain.manifest.MoonstoneToml) ![64]u8 {
+    const hashes = try allocator.alloc([]const u8, profile.packages.len);
+    defer allocator.free(hashes);
+    for (profile.packages, hashes) |ref, *hash| hash.* = ref.realization_hash;
+    std.mem.sort([]const u8, hashes, {}, compareLines);
+    const requirements = try requirementsHash(allocator, mt.dependencies.items);
+    defer allocator.free(requirements);
+    const identity = try std.json.Stringify.valueAlloc(allocator, .{
+        .name = mt.package.name,
+        .version = mt.package.version,
+        .kind = mt.package.kind.as_string(),
+        .description = mt.package.description,
+    }, .{});
+    defer allocator.free(identity);
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update(profile.id);
+    hasher.update("\n");
+    hasher.update(mt.runtimeConstraint());
+    hasher.update("\n");
+    hasher.update(identity);
+    hasher.update(requirements);
+    for (hashes) |hash| {
+        hasher.update("\n");
+        hasher.update(hash);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn projectionMatches(allocator: std.mem.Allocator, io: std.Io, profile: *const moonstone.domain.resolution_profile.ResolutionProfile, mt: *const moonstone.domain.manifest.MoonstoneToml) !bool {
+    const expected = try projectionRevision(allocator, profile, mt);
+    var buf: [65]u8 = undefined;
+    const actual = std.Io.Dir.cwd().readFile(io, ".moonstone/env/profile.revision", &buf) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return std.mem.eql(u8, actual, &expected);
 }
 
 fn checkEnvFile(dir: std.Io.Dir, io: std.Io, name: []const u8) !void {
@@ -6000,6 +6108,23 @@ test "attributed resolve event delivers determinate progress to package row" {
     try std.testing.expect(cell_writer.buffered().len > 0);
     try std.testing.expect(!std.mem.eql(u8, cell_writer.buffered(), "     "));
     try std.testing.expect(!std.mem.eql(u8, cell_writer.buffered(), "⣿⣿⣿⣿⣿"));
+}
+
+test "requirements hash ignores declaration order and includes local locators" {
+    const allocator = std.testing.allocator;
+    const local = moonstone.domain.manifest.StoreDependency{ .name = "helper", .resolver = "path", .constraint = "../helper" };
+    const other = moonstone.domain.manifest.StoreDependency{ .name = "second", .constraint = "^1.0.0" };
+    const original = try requirementsHash(allocator, &.{ local, other });
+    defer allocator.free(original);
+    const reordered = try requirementsHash(allocator, &.{ other, local });
+    defer allocator.free(reordered);
+    try std.testing.expectEqualStrings(original, reordered);
+    var moved = local;
+    moved.constraint = "../different";
+    const changed = try requirementsHash(allocator, &.{ moved, other });
+    defer allocator.free(changed);
+    try std.testing.expect(!std.mem.eql(u8, original, changed));
+    try std.testing.expect(!lockedEntriesDependenciesMatch(&.{local}, &.{}));
 }
 
 test "runtime-only project can replay a fresh lock without dependencies" {

@@ -78,9 +78,9 @@ against a concurrent writer during commit without a separate race test.
 - Applying the website's dependency request once succeeded. Replaying the
   same request failed with `ManifestConflict`. A pre-existing stale revision
   and simultaneous writers are distinct cases.
-- After adding a path dependency with `--no-sync`, the manifest and lock
-  included it while the live projection did not. An early 0.13 candidate
-  reported a clean check. Test this state before collapsing any commands.
+- An early 0.13 candidate accepted a stale environment after a deferred
+  dependency change. Deferred edits now preserve the lock and environment.
+  The regression tests check both a live project and a fresh checkout.
 
 ## Names to evaluate after choosing the surface
 
