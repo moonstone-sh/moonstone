@@ -139,7 +139,10 @@
           ],
           "properties": {
             "kind": {
-              "const": "set_dependency"
+              "enum": [
+                "add_dependency",
+                "set_dependency"
+              ]
             },
             "dependency": {
               "$ref": "#/$defs/dependency"

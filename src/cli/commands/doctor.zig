@@ -637,7 +637,7 @@ pub const DoctorCommand = struct {
 
         return try std.fmt.allocPrint(
             allocator,
-            "FAIL: native module cannot resolve the Lua C API from the active runtime ('undefined symbol: lua_*'). The runtime lacks exported Lua API symbols. Upgrade the selected Moonstone Lua runtime (for example, 'moon use lua@5.4.8') and run 'moon sync'.",
+            "FAIL: native module cannot resolve the Lua C API from the active runtime ('undefined symbol: lua_*'). The runtime lacks exported Lua API symbols. Upgrade the selected Moonstone Lua runtime (for example, 'moon set lua@5.4.8') and run 'moon sync'.",
             .{},
         );
     }
@@ -695,7 +695,7 @@ test "doctor identifies missing Lua API exports from native module loader output
 
     try std.testing.expect(message != null);
     try std.testing.expectStringContains(message.?, "runtime lacks exported Lua API symbols");
-    try std.testing.expectStringContains(message.?, "moon use lua@5.4.8");
+    try std.testing.expectStringContains(message.?, "moon set lua@5.4.8");
 }
 
 test "doctor leaves unrelated native module failures to their dedicated diagnostics" {

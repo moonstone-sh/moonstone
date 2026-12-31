@@ -106,6 +106,7 @@ export const manifestEditRegistrySchema = v.strictObject({
 export const manifestOperationSchema = v.union([
   v.strictObject({ kind: v.literal('remove_script'), name: nonEmptyString }),
   v.strictObject({ kind: v.literal('set_runtime'), runtime: runtimeSchema }),
+  v.strictObject({ kind: v.literal('add_dependency'), dependency: manifestEditDependencySchema }),
   v.strictObject({ kind: v.literal('set_dependency'), dependency: manifestEditDependencySchema }),
   v.strictObject({ kind: v.literal('remove_dependency'), name: nonEmptyString }),
   v.strictObject({ kind: v.literal('set_registry'), registry: manifestEditRegistrySchema }),
