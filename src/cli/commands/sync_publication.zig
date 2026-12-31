@@ -17,6 +17,7 @@ pub const Recovery = enum { none, discarded, rolled_back, committed };
 
 pub fn acquire(root: Dir, io: Io) !Io.File {
     try root.createDirPath(io, ".moonstone");
+    if (@import("builtin").os.tag == .windows) return acquireWindows(root);
     // A nonblocking lock also prevents recursive sync from deadlocking a build.
     return root.createFile(io, ".moonstone/sync.writer", .{
         .truncate = false,
@@ -26,6 +27,40 @@ pub fn acquire(root: Dir, io: Io) !Io.File {
         error.WouldBlock => error.ProjectSyncBusy,
         else => err,
     };
+}
+
+// Wine does not implement the NtLockFile mode used by Zig 0.16. Denying
+// sharing on the writer handle serializes opens atomically on Windows and
+// Wine. OPEN_IF preserves an existing marker and closing the handle (also on
+// process death) releases the lock. Resolve relative to the caller's root.
+fn acquireWindows(root: Dir) !Io.File {
+    const w = std.os.windows;
+    const name = std.unicode.utf8ToUtf16LeStringLiteral(".moonstone\\sync.writer");
+    var handle: w.HANDLE = undefined;
+    var status: w.IO_STATUS_BLOCK = undefined;
+    switch (w.ntdll.NtCreateFile(
+        &handle,
+        .{ .STANDARD = .{ .SYNCHRONIZE = true }, .GENERIC = .{ .WRITE = true } },
+        &.{ .RootDirectory = root.handle, .ObjectName = @constCast(&w.UNICODE_STRING.init(name)) },
+        &status,
+        null,
+        .{ .NORMAL = true },
+        .{}, // no FILE_SHARE_READ, WRITE or DELETE
+        .OPEN_IF,
+        .{ .NON_DIRECTORY_FILE = true, .IO = .SYNCHRONOUS_NONALERT },
+        null,
+        0,
+    )) {
+        .SUCCESS => return .{ .handle = handle, .flags = .{ .nonblocking = false } },
+        .SHARING_VIOLATION, .DELETE_PENDING => return error.ProjectSyncBusy,
+        .ACCESS_DENIED => return error.AccessDenied,
+        .FILE_IS_A_DIRECTORY => return error.IsDir,
+        .NOT_A_DIRECTORY => return error.NotDir,
+        .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+        .DISK_FULL => return error.NoSpaceLeft,
+        .CANCELLED => return error.Canceled,
+        else => |err| return w.unexpectedStatus(err),
+    }
 }
 
 fn exists(root: Dir, io: Io, path: []const u8) !bool {
