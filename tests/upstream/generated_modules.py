@@ -48,7 +48,7 @@ def check_types(server, project, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("moon", type=Path)
-    parser.add_argument("--quaver", type=Path, help="Quaver 0.2.0 source checkout")
+    parser.add_argument("--quaver", type=Path, help="Quaver 0.2.0 or 0.3.0 source checkout")
     parser.add_argument("--luals", type=Path, help="Lua language server executable")
     opts = parser.parse_args()
     moon = opts.moon.resolve(strict=True)

@@ -16,6 +16,16 @@ fn fault(data: ?*anyopaque, from: Dir, src: []const u8, to: Dir, dest: []const u
     if (remaining == 0) std.posix.raise(.KILL) catch unreachable;
 }
 
+fn deleteFileFault(data: ?*anyopaque, dir: Dir, path: []const u8) Dir.DeleteFileError!void {
+    try original.dirDeleteFile(data, dir, path);
+    if (std.mem.eql(u8, path, ".moonstone/sync-stage/prepared")) std.posix.raise(.KILL) catch unreachable;
+}
+
+fn deleteDirFault(data: ?*anyopaque, dir: Dir, path: []const u8) Dir.DeleteDirError!void {
+    try original.dirDeleteDir(data, dir, path);
+    if (std.mem.eql(u8, path, ".moonstone/sync-stage/previous")) std.posix.raise(.KILL) catch unreachable;
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
@@ -37,12 +47,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    try publication.prepare(root, io, "old");
-    try root.createDirPath(io, publication.staged ++ "/old");
-    try publication.publish(root, io, true, true);
-    _ = try publication.recover(root, io, allocator);
-    try publication.prepare(root, io, "new");
-    try root.createDirPath(io, publication.staged ++ "/new");
     original = io.vtable;
     var hooked = original.*;
     hooked.dirRename = fault;
@@ -50,7 +54,21 @@ pub fn main(init: std.process.Init) !void {
     faulty_io.vtable = &hooked;
     remaining = boundary;
     no_space = std.mem.eql(u8, args[1], "full");
-    publication.publish(root, faulty_io, true, true) catch |err| {
+    if (std.mem.eql(u8, args[1], "interrupt-recovery")) {
+        // 1 and 2 interrupt rollback renames. 3 and 4 kill after removing
+        // the retired generation and the journal, respectively.
+        if (boundary == 3) hooked.dirDeleteDir = deleteDirFault;
+        if (boundary == 4) hooked.dirDeleteFile = deleteFileFault;
+        _ = try publication.recover(root, faulty_io, allocator);
+        return error.FaultNotTriggered;
+    }
+    try publication.prepare(root, io, "old");
+    try root.createDirPath(io, publication.staged ++ "/old");
+    try publication.publish(root, io, true, "old");
+    _ = try publication.recover(root, io, allocator);
+    try publication.prepare(root, io, "new");
+    try root.createDirPath(io, publication.staged ++ "/new");
+    publication.publish(root, faulty_io, true, "new") catch |err| {
         if (no_space and err == error.NoSpaceLeft) return;
         return err;
     };

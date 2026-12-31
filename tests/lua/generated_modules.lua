@@ -50,7 +50,7 @@ print("PASS operations", t.id)
 if not arg[1] then return end
 package.path = arg[1] .. "/src/?.lua;" .. package.path
 local q = require("quaver")
-assert(q.version == "0.2.0", q.version)
+assert(q.version == "0.2.0" or q.version == "0.3.0", q.version)
 local ctx = require("quaver.flavors").context({})
 assert(ctx.target.id == t.id and ctx.runtime_known)
 local load_source = rawget(_G, "loadstring") or load

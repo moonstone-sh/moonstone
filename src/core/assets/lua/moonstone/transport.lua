@@ -34,6 +34,12 @@ local function decode(bytes, r)
     local n = assert(tonumber(bytes:sub(pos, stop - 1)))
     pos = stop + 1
     if tag == "d" then return n end
+    if tag == "b" then
+      local start = pos
+      pos = pos + n
+      assert(pos <= #bytes)
+      return bytes:sub(start, pos - 1)
+    end
     if tag == "s" then
       local start = pos
       pos = pos + 2 * n
@@ -65,7 +71,9 @@ local function invoke(directory, argv, mode)
   if not cli or cli == "" then return fail(r, "Run this script through moon run or moon exec") end
   local windows = package.config:sub(1, 1) == "\\"
   if windows and cli:find('["!%%\r\n]') then return fail(r, "Unsupported Moonstone executable path") end
-  local parts = { windows and '""%MOONSTONE_CLI%"' or '"$MOONSTONE_CLI"', "--internal-lua-v1", mode, encode(directory) }
+  -- POSIX popen preserves arbitrary bytes. Older CLIs ignore the opt-in
+  -- and emit the same hex frames used by Windows text pipes.
+  local parts = { windows and '""%MOONSTONE_CLI%"' or 'MOONSTONE_LUA_BINARY=1 "$MOONSTONE_CLI"', "--internal-lua-v1", mode, encode(directory) }
   for _, arg in ipairs(argv) do parts[#parts + 1] = encode(arg) end
   local command = table.concat(parts, " ") .. (windows and '"' or "")
   if #command > (windows and 7900 or 120000) then return fail(r, "Moonstone arguments too long") end

@@ -36,8 +36,18 @@ fn exists(root: Dir, io: Io, path: []const u8) !bool {
     return true;
 }
 
+fn presentAs(root: Dir, io: Io, path: []const u8, kind: Io.File.Kind) !bool {
+    const stat = root.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (stat.kind != kind) return error.InvalidSyncJournal;
+    return true;
+}
+
 pub fn needsRecovery(root: Dir, io: Io) !bool {
-    return exists(root, io, journal);
+    if (!try presentAs(root, io, transaction, .directory)) return false;
+    return try presentAs(root, io, journal, .file) or try presentAs(root, io, previous, .directory);
 }
 
 pub fn readLock(root: Dir, io: Io, allocator: Allocator) !?[]u8 {
@@ -70,46 +80,101 @@ pub fn prepare(root: Dir, io: Io, bytes: ?[]const u8) !void {
     if (bytes) |data| try write(root, io, pending, data);
 }
 
-// If publication was interrupted before the commit rename, put the old
-// projection back. Every rollback rename is restartable. Never discard the
-// previous generation until the journal has been interpreted successfully.
-pub fn recover(root: Dir, io: Io, allocator: Allocator) !Recovery {
-    if (!try exists(root, io, transaction)) return .none;
-    if ((try root.statFile(io, transaction, .{ .follow_symlinks = false })).kind != .directory)
-        return error.InvalidSyncJournal;
-    var result: Recovery = .discarded;
-    if (try needsRecovery(root, io)) {
-        const mode = try root.readFileAlloc(io, journal, allocator, .limited(32));
-        defer allocator.free(mode);
-        const with_lock = std.mem.eql(u8, mode, "env+lock");
-        if (!with_lock and !std.mem.eql(u8, mode, "env")) return error.InvalidSyncJournal;
-        const uncommitted = try exists(root, io, if (with_lock) pending else staged);
-        if (uncommitted) {
-            if (!try exists(root, io, staged)) try root.rename(live, root, staged, io);
-            if (try exists(root, io, previous)) {
-                if (try exists(root, io, live)) return error.InvalidSyncJournal;
-                try root.rename(previous, root, live, io);
-            }
-            result = .rolled_back;
-        } else {
-            if (!try exists(root, io, live)) return error.InvalidSyncJournal;
-            result = .committed;
-        }
-        try root.deleteFile(io, journal);
-    }
-    try root.deleteTree(io, transaction);
-    return result;
+fn fingerprint(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
-pub fn publish(root: Dir, io: Io, project_env: bool, replace_lock: bool) !void {
+// The old environment may not exist on first sync. Record that fact before
+// moving anything, so losing a staged directory cannot turn an old live
+// environment into a rollback victim. A missing next.lock alone is not proof
+// that it was promoted.
+const Journal = struct {
+    had_env: bool,
+    next_hash: ?[64]u8,
+
+    fn save(self: Journal, root: Dir, io: Io) !void {
+        var buffer: [67]u8 = undefined;
+        buffer[0..3].* = if (self.had_env) "1:1".* else "1:0".*;
+        if (self.next_hash) |hash| buffer[3..].* = hash;
+        try write(root, io, journal, if (self.next_hash == null) buffer[0..3] else &buffer);
+    }
+
+    fn parse(bytes: []const u8) !Journal {
+        if (bytes.len != 3 and bytes.len != 67) return error.InvalidSyncJournal;
+        if (!std.mem.eql(u8, bytes[0..2], "1:") or (bytes[2] != '0' and bytes[2] != '1'))
+            return error.InvalidSyncJournal;
+        for (bytes[3..]) |ch| if (!std.ascii.isHex(ch)) return error.InvalidSyncJournal;
+        return .{ .had_env = bytes[2] == '1', .next_hash = if (bytes.len == 67) bytes[3..][0..64].* else null };
+    }
+};
+
+pub fn recover(root: Dir, io: Io, allocator: Allocator) !Recovery {
+    if (!try presentAs(root, io, transaction, .directory)) return .none;
+    const backup = try presentAs(root, io, previous, .directory);
+    if (!try presentAs(root, io, journal, .file)) {
+        // The previous generation is never scratch space. Do not sweep an
+        // orphaned backup even if the journal was removed out of band.
+        if (backup) return error.InvalidSyncJournal;
+        try root.deleteTree(io, transaction);
+        return .discarded;
+    }
+    const bytes = root.readFileAlloc(io, journal, allocator, .limited(68)) catch |err| switch (err) {
+        error.StreamTooLong => return error.InvalidSyncJournal,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+    const record = try Journal.parse(bytes);
+    const candidate = try presentAs(root, io, staged, .directory);
+    const projected = try presentAs(root, io, live, .directory);
+    const lock_pending = try presentAs(root, io, pending, .file);
+    if ((!record.had_env and backup) or (record.next_hash == null and lock_pending))
+        return error.InvalidSyncJournal;
+
+    const committed = if (record.next_hash != null) !lock_pending else !candidate;
+    if (committed) {
+        if (candidate or !projected) return error.InvalidSyncJournal;
+        if (record.next_hash) |expected| {
+            if (!try presentAs(root, io, lock_path, .file)) return error.InvalidSyncJournal;
+            const current = (try readLock(root, io, allocator)) orelse return error.InvalidSyncJournal;
+            defer allocator.free(current);
+            if (!std.mem.eql(u8, &expected, &fingerprint(current))) return error.InvalidSyncJournal;
+        }
+        // Keep the journal through deletion of the backup. A crash during
+        // recursive cleanup must be distinguishable from a lost journal.
+        if (backup) try root.deleteTree(io, previous);
+    } else {
+        // Before promotion, the original is either live or parked. After
+        // promotion it must be parked. Check this before the first rename.
+        if (candidate) {
+            if (backup and projected or (backup or projected) != record.had_env)
+                return error.InvalidSyncJournal;
+        } else {
+            if (!projected or backup != record.had_env) return error.InvalidSyncJournal;
+            try root.rename(live, root, staged, io);
+        }
+        if (backup) try root.rename(previous, root, live, io);
+    }
+    try root.deleteFile(io, journal);
+    try root.deleteTree(io, transaction);
+    return if (committed) .committed else .rolled_back;
+}
+
+pub fn publish(root: Dir, io: Io, project_env: bool, replacement: ?[]const u8) !void {
     if (project_env) {
-        try write(root, io, journal, if (replace_lock) "env+lock" else "env");
-        if (try exists(root, io, live)) try root.rename(live, root, previous, io);
+        if (!try presentAs(root, io, staged, .directory)) return error.InvalidStagedEnvironment;
+        const record: Journal = .{
+            .had_env = try presentAs(root, io, live, .directory),
+            .next_hash = if (replacement) |bytes| fingerprint(bytes) else null,
+        };
+        try record.save(root, io);
+        if (record.had_env) try root.rename(live, root, previous, io);
         try root.rename(staged, root, live, io);
     }
     // Foreign sync only publishes the lock. On host locked replay the env
     // promotion above was the commit point and no lock bytes are rewritten.
-    if (replace_lock) try root.rename(pending, root, lock_path, io);
+    if (replacement != null) try root.rename(pending, root, lock_path, io);
 }
 
 test "interrupted publication recovers a complete generation at every rename boundary" {
@@ -124,12 +189,12 @@ test "interrupted publication recovers a complete generation at every rename bou
                 defer tmp.cleanup();
                 const root = tmp.dir;
                 try prepare(root, io, "initial");
-                try publish(root, io, false, true);
+                try publish(root, io, false, "initial");
                 _ = try recover(root, io, allocator);
                 if (had_env) try root.createDirPath(io, live ++ "/old");
                 try prepare(root, io, if (replace_lock) "replacement" else null);
                 try root.createDirPath(io, staged ++ "/new");
-                if (stop >= 1) try write(root, io, journal, if (replace_lock) "env+lock" else "env");
+                if (stop >= 1) try (Journal{ .had_env = had_env, .next_hash = if (replace_lock) fingerprint("replacement") else null }).save(root, io);
                 if (stop >= 2 and had_env) try root.rename(live, root, previous, io);
                 if (stop >= 3) try root.rename(staged, root, live, io);
                 if (stop >= 4 and replace_lock) try root.rename(pending, root, lock_path, io);
@@ -160,7 +225,7 @@ test "publication rejects concurrent writer and revisions changed during resolut
     try verifyInputs(root, io, allocator, "manifest", null);
     try std.testing.expectError(error.ProjectChangedDuringSync, verifyInputs(root, io, allocator, "stale", null));
     try prepare(root, io, "foreign");
-    try publish(root, io, false, true);
+    try publish(root, io, false, "foreign");
     try std.testing.expectError(error.ProjectChangedDuringSync, verifyInputs(root, io, allocator, "manifest", null));
     try std.testing.expectError(error.ProjectChangedDuringSync, verifyInputs(root, io, allocator, "manifest", "stale"));
 }
@@ -176,9 +241,85 @@ test "failed lock replacement rolls back an already promoted environment" {
     try root.createDirPath(io, staged ++ "/new");
     // A non-empty directory at the destination forces the final rename to fail.
     try root.createDirPath(io, lock_path ++ "/obstacle");
-    if (publish(root, io, true, true)) |_| return error.UnexpectedCommit else |_| {}
+    if (publish(root, io, true, "candidate")) |_| return error.UnexpectedCommit else |_| {}
     try std.testing.expect(try exists(root, io, live ++ "/new"));
     try std.testing.expectEqual(Recovery.rolled_back, try recover(root, io, allocator));
     try std.testing.expect(try exists(root, io, live ++ "/old"));
     try std.testing.expect(try exists(root, io, lock_path ++ "/obstacle"));
+}
+
+test "missing pending file cannot falsely prove the lock was committed" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |had_env| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = tmp.dir;
+        try write(root, io, lock_path, "old");
+        try prepare(root, io, "candidate");
+        try root.createDirPath(io, staged ++ "/new");
+        if (had_env) try root.createDirPath(io, live ++ "/old");
+        try (Journal{ .had_env = had_env, .next_hash = fingerprint("candidate") }).save(root, io);
+        if (had_env) try root.rename(live, root, previous, io);
+        try root.rename(staged, root, live, io);
+        try root.deleteFile(io, pending);
+        try std.testing.expectError(error.InvalidSyncJournal, recover(root, io, allocator));
+        try std.testing.expect(try needsRecovery(root, io));
+        try std.testing.expectEqual(had_env, try exists(root, io, previous ++ "/old"));
+        try std.testing.expect(try exists(root, io, live ++ "/new"));
+        const current = (try readLock(root, io, allocator)).?;
+        defer allocator.free(current);
+        try std.testing.expectEqualStrings("old", current);
+    }
+}
+
+test "orphaned backup and malformed journal are retained for inspection" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = tmp.dir;
+    try root.createDirPath(io, previous ++ "/old");
+    try std.testing.expect(try needsRecovery(root, io));
+    try std.testing.expectError(error.InvalidSyncJournal, recover(root, io, allocator));
+    for ([_][]const u8{ "", "1:2", "1:1bad", "1:0" ++ "z" ** 64, "x" ** 120 }) |malformed| {
+        try write(root, io, journal, malformed);
+        try std.testing.expectError(error.InvalidSyncJournal, recover(root, io, allocator));
+        try std.testing.expect(try exists(root, io, previous ++ "/old"));
+    }
+}
+
+test "missing stage cannot cause recovery to remove an untouched live environment" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = tmp.dir;
+    try root.createDirPath(io, live ++ "/old");
+    try prepare(root, io, "candidate");
+    try (Journal{ .had_env = true, .next_hash = fingerprint("candidate") }).save(root, io);
+    try std.testing.expectError(error.InvalidSyncJournal, recover(root, io, std.testing.allocator));
+    try std.testing.expect(try exists(root, io, live ++ "/old"));
+    try std.testing.expect(try exists(root, io, pending));
+}
+
+test "first sync, locked replay, and repeated cleanup leave no transaction" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = tmp.dir;
+    const contents = "version = 3\n";
+    for ([_]?[]const u8{ contents, null }) |replacement| {
+        try prepare(root, io, replacement);
+        try root.createDirPath(io, staged ++ "/bin");
+        try publish(root, io, true, replacement);
+        try std.testing.expect(try needsRecovery(root, io));
+        try std.testing.expectEqual(Recovery.committed, try recover(root, io, allocator));
+        try std.testing.expectEqual(Recovery.none, try recover(root, io, allocator));
+        try std.testing.expect(!try exists(root, io, transaction));
+        try std.testing.expect(try exists(root, io, live ++ "/bin"));
+        const lock = (try readLock(root, io, allocator)).?;
+        defer allocator.free(lock);
+        try std.testing.expectEqualStrings(contents, lock);
+    }
 }

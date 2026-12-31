@@ -43,13 +43,25 @@ Use a fresh Moonstone home in at least one job to exercise downloads and source 
 - Live path and link dependencies require local sources and cannot be realized for a foreign profile. Prefer published artifacts for portable releases. A local link registration stays on the developer's machine.
 - A successful profile check does not prove that a native extension loads, an executable starts, or a packaged application includes every runtime file. Test those operations on the target.
 
-## Reproduce the two-home test
+## Reproduce native replay
 
-Build the CLI using Zig 0.16.0, then run the opt-in registry test from the repository root. It uses disposable directories and needs registry access.
+Use Zig 0.16.0 and Python 3.11 or newer. The integration test needs public registry access during generation and initial replay. It uses temporary Moonstone homes and executes the downloaded Lua interpreter.
 
 ```sh
 zig build
 bash tests/upstream/lock_portability.sh
 ```
 
-The test checks missing-profile rejection, a second target, locked replay with and without network access, and a consumer whose store initially contains only the host runtime. All lock changes go through Moonstone.
+The shell entry point runs the same Python test as Native Lifecycle. On Windows, use `python tests/platform/lock_replay.py`. To share the exact candidate between machines, generate it once in a new directory and transfer both files in that directory unchanged.
+
+```sh
+python3 tests/platform/lock_replay.py --author portable-project
+# On the receiving machine, build Moonstone for that host, then run
+python3 tests/platform/lock_replay.py --consume portable-project
+```
+
+The author adds profiles in sequence. Every addition must retain earlier profile records and leave the host environment in place. The CI author runs on Ubuntu x86-64. Its artifact contains only the manifest and generated lock. Consumers replay those same bytes on Linux GNU x86-64 and ARM64, macOS Intel and Apple Silicon, and Windows x86-64 GNU. An extra Ubuntu job runs the musl-built CLI. Moonstone maps Linux hosts to GNU runtime profiles, so that job gives no evidence of Lua compatibility on a musl-only distribution.
+
+The consumer starts with an empty store. Offline replay must fail there. Online locked replay installs the host runtime and executes Lua 5.4. The Lua process calls `require("moonstone").list()` to verify the generated module and its CLI bridge. A foreign profile with uncached artifacts must fail its own check while the host check succeeds. The consumer warms that foreign profile and repeats its replay offline. Finally, a fresh checkout uses the warm store to install and execute Lua offline. Every locked operation must preserve the lock bytes.
+
+The test deliberately omits the supported `aarch64-freebsd` profile. Both `--check` and `--locked` must report the missing profile before and after host installation, leaving the lock, environment directory identity and environment metadata unchanged. This checks rejection only. The test does not execute a FreeBSD runtime, run on RISC-V or Windows ARM64, or cover native package builds.

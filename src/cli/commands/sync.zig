@@ -2034,7 +2034,10 @@ pub const SyncCommand = struct {
                 return error.SyncRecoveryRequired;
             }
         } else {
-            const recovery = try publication.recover(root, io, allocator);
+            const recovery = publication.recover(root, io, allocator) catch |err| {
+                if (err == error.InvalidSyncJournal) ctx.error_detail = .{ .message = .{ .msg = "Cannot confirm the interrupted sync state. Preserve .moonstone/sync-stage, .moonstone/env and moonstone.lock for inspection before retrying." } };
+                return err;
+            };
             if (recovery != .none) {
                 if (emitter) |e| try e.emit(io, .STATUS, name, "sync.recovered", .{ .action = @tagName(recovery) });
             }
@@ -4239,7 +4242,7 @@ pub const SyncCommand = struct {
         {
             const prior = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(prior);
-            try publication.publish(root, io, target_is_host, replacement != null);
+            try publication.publish(root, io, target_is_host, replacement);
             ctx.recordPublication();
             // A failed cleanup is safe to retry on the next sync. The final
             // rename has committed and must never be reported as a rollback.
