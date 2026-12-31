@@ -1,5 +1,6 @@
 """Generate one portable project and replay its exact lock on native runners."""
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
@@ -14,14 +15,30 @@ TARGETS = ("x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-macos", "aarch64-mac
 ABSENT = "aarch64-freebsd"
 
 
-class ReplayDirectory(tempfile.TemporaryDirectory):
-    def cleanup(self):
-        # A recently executed runtime can remain delete-pending on Windows.
-        # Retry teardown only. Persistent errors and test failures still fail CI.
+def extended_path(directory):
+    """Preserve literal Windows filenames, including trailing dots."""
+    if directory.startswith("\\\\?\\"):
+        return directory
+    if directory.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + directory[2:]
+    return "\\\\?\\" + directory
+
+
+@contextmanager
+def workspace():
+    directory = os.path.abspath(tempfile.mkdtemp(prefix="ml-"))
+    try:
+        yield Path(directory)
+    finally:
+        # The Windows Lua 5.4.9 archive includes a literal "._." entry. Win32
+        # strips its final dot unless the whole walk uses extended paths.
+        target = extended_path(directory) if os.name == "nt" else directory
         for attempt in range(10):
             try:
-                return super().cleanup()
+                shutil.rmtree(target)
+                break
             except OSError as exc:
+                # Scanners can briefly hold the executable after Lua exits.
                 if getattr(exc, "winerror", None) not in (5, 32, 145) or attempt == 9:
                     raise
                 time.sleep(0.5)
@@ -150,8 +167,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.author and args.expect:
         parser.error("--expect requires a replay")
-    with ReplayDirectory(prefix="moon-lock-") as directory:
-        work = Path(directory)
+    with workspace() as work:
         if not args.consume:
             author(work, args.author or work / "transfer")
         if not args.author:
