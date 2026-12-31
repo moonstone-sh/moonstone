@@ -5,12 +5,26 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 MOON = Path(os.environ.get("MOON_BIN", ROOT / "zig-out/bin" / ("moon.exe" if os.name == "nt" else "moon"))).resolve()
 TARGETS = ("x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-macos", "aarch64-macos", "x86_64-windows-gnu")
 ABSENT = "aarch64-freebsd"
+
+
+class ReplayDirectory(tempfile.TemporaryDirectory):
+    def cleanup(self):
+        # A recently executed runtime can remain delete-pending on Windows.
+        # Retry teardown only. Persistent errors and test failures still fail CI.
+        for attempt in range(10):
+            try:
+                return super().cleanup()
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 145) or attempt == 9:
+                    raise
+                time.sleep(0.5)
 
 
 class Project:
@@ -136,7 +150,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.author and args.expect:
         parser.error("--expect requires a replay")
-    with tempfile.TemporaryDirectory(prefix="moon-lock-") as directory:
+    with ReplayDirectory(prefix="moon-lock-") as directory:
         work = Path(directory)
         if not args.consume:
             author(work, args.author or work / "transfer")
