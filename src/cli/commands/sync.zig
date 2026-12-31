@@ -4223,7 +4223,7 @@ pub const SyncCommand = struct {
                 .kind = mt.package.kind.as_string(),
                 .description = mt.package.description,
             });
-            if (try countEnvIssues(allocator, io, publication.staged) != 0) {
+            if (try countEnvIssues(allocator, io, publication.staged, ctx) != 0) {
                 ctx.error_detail = .{ .message = .{ .msg = "The staged environment has missing files or broken links. The previous environment was preserved. Run 'moon doctor' to inspect the store." } };
                 return error.InvalidStagedEnvironment;
             }
@@ -4355,7 +4355,7 @@ pub const SyncCommand = struct {
         }
 
         if (moonstone.platform.target.isHost(target)) {
-            const env_issues = try countEnvIssues(allocator, io, ".moonstone/env");
+            const env_issues = try countEnvIssues(allocator, io, ".moonstone/env", null);
             if (env_issues > 0) {
                 issues += 1;
                 const msg = try std.fmt.allocPrint(allocator, ".moonstone/env has {d} issue(s); run 'moon sync'.", .{env_issues});
@@ -4806,7 +4806,19 @@ fn reportCheck(emitter: ?*ndjson.Emitter, io: std.Io, stdout: *std.Io.Writer, ab
     }
 }
 
-fn countEnvIssues(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !usize {
+fn checkEnvFile(dir: std.Io.Dir, io: std.Io, name: []const u8) !void {
+    if (comptime builtin.os.tag == .windows) {
+        // Wine's handle-relative NtQueryAttributesFile is unreliable for
+        // projected files. Open the actual target, including through symlinks,
+        // and require a readable non-directory instead.
+        const file = try dir.openFile(io, name, .{ .allow_directory = false });
+        file.close(io);
+    } else {
+        try dir.access(io, name, .{});
+    }
+}
+
+fn countEnvIssues(allocator: std.mem.Allocator, io: std.Io, path: []const u8, staging: ?*router.Context) !usize {
     var issues: usize = 0;
     var env_dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return 1;
@@ -4814,9 +4826,13 @@ fn countEnvIssues(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u
     };
     defer env_dir.close(io);
 
-    const interpreter = if (builtin.os.tag == .windows) "bin/lua.exe" else "bin/lua";
+    const interpreter = if (builtin.os.tag == .windows) "bin\\lua.exe" else "bin/lua";
     for ([_][]const u8{ interpreter, "env.toml", "dependencies.toml" }) |required| {
-        env_dir.access(io, required, .{}) catch {
+        checkEnvFile(env_dir, io, required) catch |err| {
+            if (staging) |ctx| {
+                ctx.error_detail = .{ .message = .{ .msg = try std.fmt.allocPrint(allocator, "Cannot open staged {s} ({s}). The previous environment was preserved. Run 'moon doctor' to inspect the store.", .{ required, @errorName(err) }) } };
+                return error.InvalidStagedEnvironment;
+            }
             issues += 1;
         };
     }

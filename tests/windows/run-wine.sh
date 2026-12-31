@@ -29,12 +29,17 @@ case "${suite}" in
 esac
 
 prefix_root="$(mktemp -d)"
-trap 'rm -rf "${prefix_root}"' EXIT
 
 export WINEDEBUG=-all
 export WINEDLLOVERRIDES="mscoree,mshtml="
 export WINEARCH=win64
 export WINEPREFIX="${prefix_root}/wine-prefix"
+cleanup() {
+    # Wait for the test server to finish writing its registry before removal.
+    WINEPREFIX="${prefix_root}/wine-prefix" wineserver -w
+    rm -rf "${prefix_root}"
+}
+trap cleanup EXIT
 # Keep human CLI output deterministic in this CI/local compatibility harness.
 export MOONSTONE_NO_PROGRESS=1
 
