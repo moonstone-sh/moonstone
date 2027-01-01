@@ -146,11 +146,6 @@ mkdir -p "${APP}"
 (cd "${APP}" && "${MOON_BIN}" init . --name native-abi-app --no-git --no-sync)
 (cd "${APP}" && "${MOON_BIN}" set luajit@2.1 --no-sync)
 (cd "${APP}" && "${MOON_BIN}" registry add local "file://${REGISTRY}")
-cat >> "${APP}/moonstone.toml" <<'EOF'
-
-[scripts]
-probe = "abitool"
-EOF
 
 echo "━━━ the tool's C module is realized for the tool's ABI ━━━"
 (cd "${APP}" && "${MOON_BIN}" add "local:example/abitool@1.0.0" --tool --jobs 1)
@@ -172,7 +167,8 @@ LAUNCHER="${APP}/.moonstone/env/bin/abitool"
 [[ -f "${LAUNCHER}" && ! -L "${LAUNCHER}" ]] || fail "expected a launcher at ${LAUNCHER}"
 [[ "$(cd / && env -i HOME="${HOME}" PATH=/usr/bin:/bin "${LAUNCHER}")" == "${expected}" ]] || fail "launcher did not load the 5.4 module"
 [[ "$(cd "${APP}" && "${MOON_BIN}" exec -- abitool)" == "${expected}" ]] || fail "moon exec did not load the 5.4 module"
-[[ "$(cd "${APP}" && "${MOON_BIN}" run probe | grep -v -e '^> ' -e '^$')" == "${expected}" ]] || fail "moon run did not load the 5.4 module"
+echo 'assert(os.execute("abitool"))' > "${APP}/probe.lua"
+[[ "$(cd "${APP}" && "${MOON_BIN}" run probe.lua)" == "${expected}" ]] || fail "Lua caller did not reach the scoped launcher"
 
 echo "━━━ the module stays out of the project's environment ━━━"
 if find "${APP}/.moonstone/env/lib" "${APP}/.moonstone/env/share" -name 'abiprobe*' 2>/dev/null | grep -q .; then

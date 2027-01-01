@@ -10,8 +10,6 @@ const candidate_mod = @import("../candidate.zig");
 const rocks_resolver = @import("../sources/luarocks.zig");
 const moonstone_registry_resolver = @import("../sources/moonstone_registry.zig");
 const path_resolver = @import("../sources/path.zig");
-const workspace_mod = @import("../sources/workspace.zig");
-const error_context = @import("../../diagnostics/error_context.zig");
 const links_mod = @import("../../store/links.zig");
 const platform_target = @import("../../platform/target.zig");
 const package_spec = @import("../../domain/package_spec.zig");
@@ -69,15 +67,6 @@ pub const RegistryProvider = struct {
     lua_metadata_interpreter_context: ?*anyopaque = null,
     rocks_metadata_prefetch: ?*const metadata_prefetch.RocksMetadataPrefetch = null,
     targets: []const term_mod.Term = &.{},
-    /// Declared orbit members of the current workspace. Empty for a standalone
-    /// project, which leaves every path below behaving exactly as before.
-    ///
-    /// Held here rather than only on the Coordinator because THIS is where
-    /// transitive dependencies are resolved: a member depending on a sibling
-    /// member (ink-lab -> lab -> core) must resolve locally at every depth, or
-    /// the workspace is only half local and the rest silently falls back to
-    /// published copies.
-    workspace: workspace_mod.Members = .{ .items = &.{} },
 
     // Arena for all package metadata (versions, strings, descriptors, artifacts)
     arena: std.heap.ArenaAllocator,
@@ -251,12 +240,15 @@ pub const RegistryProvider = struct {
                     // Flesh out remote_desc if missing
                     if (art.location == .remote and art.origin == .moonstone_registry and art.remote_desc == null) {
                         const r = art.origin.moonstone_registry;
+                        if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(r.url)) return error.OfflineMode;
                         var client = registry.RegistryClient.init(self.allocator, self.io, r.url, r.token, self.env);
                         defer client.deinit();
                         var desc = try client.fetch_descriptor(r.descriptor_path);
+                        defer desc.deinit(self.allocator);
                         const arena = self.arena.allocator();
                         const selected_artifact_idx = selectArtifactForRuntime(desc, self.options) orelse return null;
                         const selected_artifact = desc.artifact[selected_artifact_idx];
+                        if (self.options.offline) try moonstone_registry_resolver.checkOfflineBlobs(desc, selected_artifact);
                         art.artifact_idx = selected_artifact_idx;
                         art.origin.moonstone_registry.artifact_idx = selected_artifact_idx;
                         art.artifact_hash = try arena.dupe(u8, selected_artifact.hash);
@@ -265,7 +257,6 @@ pub const RegistryProvider = struct {
                         art.runtime = try arena.dupe(u8, selected_artifact.runtime);
                         art.runtime_artifact_hash = try arena.dupe(u8, selected_artifact.runtime_artifact_hash);
                         art.remote_desc = try desc.clone(arena);
-                        desc.deinit(self.allocator);
                     }
                     if (request.artifact_hash) |expected_hash| {
                         if (!std.mem.eql(u8, art.artifact_hash, expected_hash)) continue;
@@ -378,11 +369,12 @@ pub const RegistryProvider = struct {
         }
 
         // 4. Check remote registries as fallback for transitive dependencies
-        if (!self.options.offline and (resolver_str == null or std.mem.eql(u8, resolver_str.?, "moonstone"))) {
+        if (resolver_str == null or std.mem.eql(u8, resolver_str.?, "moonstone")) {
             const exact_version_constraint = try std.fmt.allocPrint(self.allocator, "={s}", .{request.version});
             defer self.allocator.free(exact_version_constraint);
             for (self.registries) |reg| {
                 if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
+                if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(reg.url)) continue;
                 if (requested_registry) |identity| {
                     if (!std.mem.eql(u8, reg.name, identity)) continue;
                 }
@@ -521,47 +513,13 @@ pub const RegistryProvider = struct {
             }
         }
 
-        // A declared workspace member resolves locally, at any depth, before
-        // any declared resolver kind is consulted. Membership is location; the
-        // constraint is only an assertion, checked inside candidateFor.
-        if (self.workspace.find(name)) |member| {
-            const member_version = try semver.Version.parseCloned(arena, member.version);
-
-            // Validate against the solver's OWN parsed range rather than
-            // re-parsing a constraint string, so a workspace constraint cannot
-            // drift from what the same constraint means everywhere else.
-            //
-            // A mismatch is fatal here and does not fall through: returning
-            // the version and letting the solver come up empty would be
-            // technically equivalent but would report "no matching version",
-            // which reads like a missing package rather than what it is -- a
-            // workspace that disagrees with its own declaration.
-            for (self.targets) |t| {
-                if (!std.mem.eql(u8, t.name, name)) continue;
-                if (!t.range.contains(member_version)) {
-                    error_context.setFmt(
-                        self.allocator,
-                        "workspace member `{s}` is version {s}, which does not satisfy the declared constraint. " ++
-                            "It is declared at `{s}/moonstone.toml`. Either update the constraint or the member's version -- " ++
-                            "a member is never substituted from a registry.",
-                        .{ name, member.version, member.rel_path },
-                    );
-                    return error.WorkspaceMemberVersionMismatch;
-                }
-                break;
-            }
-
-            const candidate = try workspace_mod.candidateFor(arena, member, "*");
-            try self.artifacts.append(arena, candidate);
-            try versions.append(self.allocator, member_version);
-            return try versions.toOwnedSlice(self.allocator);
-        }
-
         if (res_constraint == .path) {
             const path = reg_constraint orelse return error.MissingPathDependency;
             const candidate = try path_resolver.resolve(arena, self.io, path, "*", self.options);
+            if (!packageNamesMatch(candidate.name, name)) return error.PathDependencyIdentityMismatch;
             try self.artifacts.append(arena, candidate);
             try versions.append(self.allocator, try semver.Version.parseCloned(arena, candidate.version));
+            return versions.toOwnedSlice(self.allocator);
         }
 
         if (res_constraint == .artifact) {
@@ -789,9 +747,10 @@ pub const RegistryProvider = struct {
         }
 
         // 4. Check remote registries
-        if (!self.options.offline and (res_constraint == null or res_constraint.? == .moonstone)) {
+        if (res_constraint == null or res_constraint.? == .moonstone) {
             for (self.registries) |reg| {
                 if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
+                if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(reg.url)) continue;
                 if (reg_constraint) |rc| if (!std.mem.eql(u8, reg.name, rc)) continue;
 
                 var client = registry.RegistryClient.init(self.allocator, self.io, reg.url, reg.token, self.env);
@@ -1000,11 +959,14 @@ pub const RegistryProvider = struct {
             if (compareResolverVersion(version, v, art_is_rocks) == 0 or (art_is_rocks and !version.revision and version.compareLuaRocksUpstream(v) == 0)) {
                 if (art.origin == .moonstone_registry and art.remote_desc == null) {
                     const r = art.origin.moonstone_registry;
+                    if (self.options.offline and !moonstone_registry_resolver.offlineRegistry(r.url)) return error.OfflineMode;
                     var client = registry.RegistryClient.init(self.allocator, self.io, r.url, r.token, self.env);
                     defer client.deinit();
                     var desc = try client.fetch_descriptor(r.descriptor_path);
+                    defer desc.deinit(self.allocator);
                     const selected_artifact_idx = selectArtifactForRuntime(desc, self.options) orelse continue;
                     const selected_artifact = desc.artifact[selected_artifact_idx];
+                    if (self.options.offline) try moonstone_registry_resolver.checkOfflineBlobs(desc, selected_artifact);
                     art.artifact_idx = selected_artifact_idx;
                     art.origin.moonstone_registry.artifact_idx = selected_artifact_idx;
                     art.artifact_hash = try arena.dupe(u8, selected_artifact.hash);
@@ -1013,7 +975,6 @@ pub const RegistryProvider = struct {
                     art.runtime = try arena.dupe(u8, selected_artifact.runtime);
                     art.runtime_artifact_hash = try arena.dupe(u8, selected_artifact.runtime_artifact_hash);
                     art.remote_desc = try desc.clone(arena);
-                    desc.deinit(self.allocator);
                 }
                 artifact = art.*;
                 break;

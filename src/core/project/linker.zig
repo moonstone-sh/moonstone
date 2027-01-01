@@ -1537,7 +1537,6 @@ pub fn link_project_env_at(
     project_runtime_name: []const u8,
     project: moonstone_modules.Project,
 ) !void {
-    _ = env_map;
     // Scope closures see every realization; the environment's own projection
     // sees only the artifacts that project into it (see
     // `projectsIntoEnvironment`).
@@ -1629,7 +1628,7 @@ pub fn link_project_env_at(
 
         if (policy.metadata_only) continue;
 
-        // A locally-sourced package (path, link, workspace member) has no
+        // A locally-sourced package (path or link) has no
         // entry in the content-addressed store -- it is live source on disk --
         // but it already carries the path it lives at. Prefer that over a
         // store lookup that can only fail for it.
@@ -1967,7 +1966,7 @@ pub fn link_project_env_at(
             try collectDeclaredTypes(allocator, io, source.name, source.root, &types_links);
 
             if (!native_build.declaresModules(allocator, io, source.root)) continue;
-            const built = try native_build.buildDeclared(allocator, io, source.name, source.root, null);
+            const built = try native_build.buildDeclared(allocator, io, source.name, source.root, null, env_map);
             defer built.deinit(allocator);
             for (built.items) |module| {
                 if (cmod_map.get(module.name)) |existing| {
@@ -2861,10 +2860,10 @@ pub fn link_project_env_at(
     try deps_aw.writer.flush();
     try deps_toml_file.writeStreamingAll(io, deps_aw.writer.buffer[0..deps_aw.writer.end]);
 
-    refreshLspConfig(allocator, io, project_root, lua_ver_dot);
+    if (std.mem.eql(u8, env_path, ".moonstone/env")) refreshLspConfig(allocator, io, project_root, lua_ver_dot);
 }
 
-fn refreshLspConfig(allocator: std.mem.Allocator, io: std.Io, project_root: std.Io.Dir, lua_ver_dot: []const u8) void {
+pub fn refreshLspConfig(allocator: std.mem.Allocator, io: std.Io, project_root: std.Io.Dir, lua_ver_dot: []const u8) void {
     const content = project_root.readFileAlloc(io, ".luarc.json", allocator, std.Io.Limit.limited(1024 * 1024)) catch return;
     defer allocator.free(content);
 

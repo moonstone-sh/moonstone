@@ -59,7 +59,7 @@ pub const ManifestApplyCommand = struct {
             \\required. The request must carry the current storage_revision from
             \\`moon manifest export --json`; stale requests change nothing.
             \\
-            \\Initial operations: set_script, remove_script, set_runtime,
+            \\Initial operations: remove_script, set_runtime,
             \\add_dependency, set_dependency, remove_dependency, set_registry,
             \\remove_registry.
             \\
@@ -72,17 +72,19 @@ pub const ManifestApplyCommand = struct {
 
         const root = try moonstone.project.discovery.enterRoot(ctx.allocator, ctx.io, ".");
         defer root.deinit(ctx.allocator);
-        var loaded = try moonstone.project.manifest_editor.load(ctx.allocator, ctx.io, std.Io.Limit.limited(1024 * 1024));
-        defer loaded.deinit(ctx.allocator);
-
-        var input: [1024 * 1024]u8 = undefined;
-        const stdin = std.Io.File.stdin();
-        const length = try stdin.readStreaming(ctx.io, &.{&input});
-        var parsed = try std.json.parseFromSlice(Request, ctx.allocator, input[0..length], .{ .allocate = .alloc_always });
+        // Read the complete bounded request before examining the manifest.
+        // A pipe may deliver many chunks while the user continues editing.
+        var buffer: [4096]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(ctx.io, &buffer);
+        const input = try reader.interface.allocRemaining(ctx.allocator, .limited(1024 * 1024));
+        defer ctx.allocator.free(input);
+        var parsed = try std.json.parseFromSlice(Request, ctx.allocator, input, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const request = parsed.value;
         if (!std.mem.eql(u8, request.contract, "moonstone:manifest-edit:v1")) return error.UnsupportedManifestEditContract;
 
+        var loaded = try moonstone.project.manifest_editor.load(ctx.allocator, ctx.io, std.Io.Limit.limited(1024 * 1024));
+        defer loaded.deinit(ctx.allocator);
         const revision = try moonstone.domain.manifest_protocol.storageRevision(ctx.allocator, loaded.source);
         defer ctx.allocator.free(revision);
         if (!std.mem.eql(u8, revision, request.expected_revision)) return error.ManifestConflict;
@@ -121,8 +123,7 @@ pub const ManifestApplyCommand = struct {
 fn sourcePreservingOperationsOnly(operations: []const OperationInput) bool {
     if (operations.len == 0) return false;
     for (operations) |operation| {
-        if (!std.mem.eql(u8, operation.kind, "set_script") and
-            !std.mem.eql(u8, operation.kind, "remove_script") and
+        if (!std.mem.eql(u8, operation.kind, "remove_script") and
             !std.mem.eql(u8, operation.kind, "add_dependency")) return false;
     }
     return true;
@@ -135,9 +136,6 @@ fn applySourcePreservingOperation(allocator: std.mem.Allocator, source: []const 
     }
 
     const name = operation.name orelse return error.InvalidManifestEditOperation;
-    if (std.mem.eql(u8, operation.kind, "set_script")) {
-        return moonstone.project.manifest_tidy.setScript(allocator, source, name, operation.command orelse return error.InvalidManifestEditOperation);
-    }
     if (std.mem.eql(u8, operation.kind, "remove_script")) return moonstone.project.manifest_tidy.removeScript(allocator, source, name);
     return error.UnsupportedManifestEditOperation;
 }
@@ -224,9 +222,7 @@ fn applyOperation(allocator: std.mem.Allocator, manifest: *moonstone.domain.mani
         }
         return error.ScriptNotFound;
     }
-    if (!std.mem.eql(u8, operation.kind, "set_script")) return error.UnsupportedManifestEditOperation;
-    const name = operation.name orelse return error.InvalidManifestEditOperation;
-    try manifest.setScript(allocator, name, operation.command orelse return error.InvalidManifestEditOperation);
+    return error.UnsupportedManifestEditOperation;
 }
 
 fn isReservedRegistryName(name: []const u8) bool {

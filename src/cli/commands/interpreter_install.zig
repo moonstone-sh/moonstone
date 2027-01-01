@@ -150,6 +150,6 @@ pub const InterpreterInstallCommand = struct {
             return error.RuntimeProvisionMissing;
         }
 
-        if (emitter) |e| try e.terminate(io, final_res.name, "ok", .{ .version = final_res.version, .path = mat_res.path, .runtime = true, .global = true }) else try stdout.print("Runtime installed to {s}. Select it with `moon set`.\n", .{mat_res.path});
+        if (emitter) |e| try e.terminate(io, final_res.name, "ok", .{ .version = final_res.version, .path = mat_res.path, .runtime = true, .global = true }) else try stdout.print("Runtime installed to {s}. Select it with `moon use`.\n", .{mat_res.path});
     }
 };

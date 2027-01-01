@@ -11,9 +11,6 @@ name = "lua"
 version = "5.4"
 abi = "5.4"
 
-[scripts]
-run = 'lua main.lua "$@"'
-
 [[dependencies]]
 name = "fun"
 constraint = "^0.1"

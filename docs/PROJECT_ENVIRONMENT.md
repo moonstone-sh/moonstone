@@ -1,5 +1,7 @@
 # The project environment
 
+Use the [typed Lua API](LUA_API.md) to run tools, sync child projects and inspect locks from Lua.
+
 `moon sync` builds `.moonstone/env` from the resolved dependency graph. This
 document describes what that directory physically contains, because two of its
 properties are observable from inside a running Lua program and have surprised
@@ -46,18 +48,17 @@ project's own `runtime`, `dev`, and `helper` dependencies. Tool modules are
 linked into `share/lua-tools/<version>/` instead, which is on no search path;
 the `.luarc.json` that `moon init` writes lists it in `workspace.library`, so
 the language server still completes a tool's API (for example in a build
-script that `require`s it under `moon exec <tool>`). A `.luarc.json` written by
+script that `require`s it under `moon exec -- <tool>`). A `.luarc.json` written by
 an earlier version needs `".moonstone/env/share/lua-tools/<version>"` added to that
 list by hand.
 
 On Linux, macOS, and the BSDs, a binary that needs its scope (Lua modules or an
 interpreter) is projected as a small generated `sh` launcher instead of a
-link. The launcher applies the same environment `moon exec <name>` applies: the
+link. The launcher applies the same environment `moon exec -- <name>` applies: the
 binary's scope first, then the project environment, then whatever the caller
 already had (`PATH`, `LUA_PATH`, `LUA_CPATH`, and any `LUA_PATH_5_x` /
 `LUA_CPATH_5_x` the caller set). The tool therefore behaves the same whether it
-is started by `moon exec`, by a plain or shell `moon run` script that calls
-several tools, by an editor, or from a shell with `.moonstone/env/bin` on
+is started by `moon exec`, by a Lua script, by an editor, or from a shell with `.moonstone/env/bin` on
 `PATH`, with or without `moon` installed. The launcher locates the environment
 from its own path and references store paths only. Interpreter binaries (`lua`,
 `luajit`, `luac`) and binaries without a scope stay links. A path-linked
@@ -65,7 +66,7 @@ tool gets the same treatment: the `bin/` scripts of a `kind = "bin"` checkout
 become launchers (its interpreter, its `src/` on `LUA_PATH`), and the shim of a
 `kind = "script"` checkout runs on the tool's declared interpreter, else the
 project's, never on whatever `lua` the caller has on `PATH`. Windows keeps links
-or copies: start Windows tools through `moon exec` or `moon run`.
+or copies: start Windows tools through `moon exec`.
 
 ### Native dependencies of a tool on another interpreter
 
@@ -407,21 +408,37 @@ Every environment contains a reserved `moonstone` module family. A
 dependency that projects its own `moonstone` module fails the sync.
 
 ```lua
-local target = require("moonstone.target")
--- { id = "lua54-aarch64-macos", family = "lua", level = 54,
---   os = "macos", arch = "aarch64",
---   runtime = { name = "lua", version = "5.4.7", abi = "lua54" } }
-
-local project = require("moonstone.project")
--- { name, version, kind, description?, dependencies = { {name, version, role}, ... } }
-
-if target.level >= 53 then ... else ... end
+local moon = require("moonstone")
+print(moon.target.id, moon.target.runtime.version)
+for _, dep in ipairs(moon.project.dependencies) do
+  print(dep.name, dep.version, dep.role)
+end
 ```
 
-`require("moonstone")` returns `{ target, project, variants }`. Both data
-modules are constant tables with LuaLS annotations, and nothing in them
-depends on the machine (no paths, no timestamps), so the same project and
-flavor always produce the same bytes.
+The root `moonstone.Module` exposes the same tables as the three direct
+imports. LuaLS reads their annotations from the synchronized environment.
+Run `moon sync` after upgrading the CLI to refresh those files.
+
+| Field | Type and contents |
+| --- | --- |
+| `target` | `moonstone.Target` extends `moonstone.Flavor` with a `runtime` record containing string fields `name`, `version` and `abi`. |
+| `project` | `moonstone.Project` has `name`, `version`, `kind`, optional `description` and a name-sorted array of `moonstone.Dependency` records with `name`, `version` and `role`. |
+| `variants` | `moonstone.Variants` provides the `language_tags`, `os_tags` and `arch_tags` arrays and the functions below. |
+
+A flavor contains `id`, `family`, numeric `level`, `os` and `arch`. The type
+distinguishes a build target from a local runtime. Tags, language families,
+levels, project kinds and dependency roles use literal unions. Runtime package
+names and versions remain open strings. These are editor types, with no
+runtime freezing or validation. Treat the tables as immutable.
+
+| Call on `moon.variants` | Result |
+| --- | --- |
+| `parse(filename)` | A variant with `stem`, `ext` and ordered `tags`, nil for ordinary names, or false plus a message for invalid tag order. |
+| `match(candidate, flavor)` | Language, OS and architecture scores at indices 1–3, or nil. A candidate needs only `tags`. |
+| `select(candidates, has_base, flavor)` | `"variant"` and an index, `"ambiguous"` and two indices, `"base"`, or `"none"`. Indices start at one. |
+| `suffixes(flavor)` | Matching suffix strings in canonical order. |
+| `resolve(name, flavor, path?)` | A matching variant filename or nil to allow ordinary loading. Raises on ambiguity. Defaults to `package.path`. |
+| `install(flavor?)` | Installs the searcher once. Defaults to the current target and returns no values. |
 
 A project's **own** sources are not projected, so their variants need the
 runtime searcher, which probes the tagged names on `package.path`:
@@ -437,21 +454,47 @@ A bundler that specializes code for a flavor reads:
 
 1. `MOONSTONE_TARGET`: the flavor to build for. `moon exec`/`moon run`
    set it from `env.toml` **unless the caller already set it**, so
-   `MOONSTONE_TARGET=lua51-x86_64-linux moon run build` asks for a flavor other
+   `MOONSTONE_TARGET=lua51-x86_64-linux moon run scripts/build.lua` asks for a flavor other
    than the host's.
 2. `moonstone.variants`: the selection rule, in Lua (`parse`, `match`,
    `select`, `suffixes`, `resolve`). It is the same rule as the linker's
    `src/core/platform/flavor.zig`; `tests/lua/variants_spec.lua` and the Zig
    tests share their cases. A tool picks files with it instead of
    reimplementing it.
-3. `moonstone.target` and `moonstone.project` fields are compile-time
-   constants. For a non-host `MOONSTONE_TARGET`, the tool builds the target
+3. Known scalar fields in `moonstone.target` and `moonstone.project` can
+   be specialized for a particular build. For a non-host `MOONSTONE_TARGET`, the tool builds the target
    table from the id (family, level, os, arch) and must not fold
    `target.runtime`, which describes the host interpreter.
 
-A tool may fold a field access only when the module was bound by
-`local x = require("moonstone.target")` (or `.project`) and `x` is never
-reassigned. After folding, a branch whose condition is constant can be
-dropped. Code that is syntactically invalid for some flavor (`<const>`,
-`//`, Luau types) cannot live in a dropped branch, because the other flavors'
-parsers still have to read it. Put it in a variant file.
+Quaver 0.2.0 recognizes a top-level local bound to
+`require("moonstone.target")` or `require("moonstone").target`, and the
+equivalent project forms. Use a single binding with literal field reads.
+A root alias such as `local m = require("moonstone")` is useful for LuaLS
+and ordinary execution, but Quaver does not generally specialize `m.target`.
+Mutation, shadowing and passing tables to unknown code can prevent folding.
+Keep syntax specific to another runtime in a tagged file. Even a branch
+that will eventually disappear must parse first.
+
+In a strict flavor build, leave the generated modules external. A bundle
+can still import them at runtime. Run it in the matching environment and
+rebuild when the selected metadata changes. A dynamic `require(name)`
+cannot establish a strict closure. Keep a complete inventory of ordinary
+module files for dynamic searchers. Do not infer reachability from the
+modules observed in one run.
+
+### Reproduce the module checks
+
+The following integration test provisions Lua 5.1 through 5.5 and LuaJIT 2.1
+in a temporary Moonstone home. It requires registry access. Both integration
+flags are optional.
+
+```sh
+python3 tests/upstream/generated_modules.py zig-out/bin/moon \
+  --luals /path/to/lua-language-server --quaver /path/to/quaver-0.2.0
+```
+
+The LuaLS check requires diagnostics for deliberate consumer errors and
+rejects unexpected warnings. The Quaver check compares actual values from
+the source, optimized code and strict mangled bundle for both import styles.
+It also checks that unknown cross-runtime metadata stays dynamic and that
+a nonliteral import fails strict analysis.

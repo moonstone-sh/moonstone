@@ -56,27 +56,6 @@ pub const GetCommand = struct {
     }
 };
 
-pub const SetCommand = struct {
-    pub const name = "set";
-    pub const description = "Create or replace one manifest script";
-    positionals: []const []const u8 = &.{},
-    command: ?[]const u8 = null,
-    pub fn printHelp(writer: *std.Io.Writer) !void {
-        try writer.writeAll("Usage: moon manifest script set <name> --command <command>\n\nCreate or replace a named script in the current project manifest.\n--command is required. Arguments are forwarded automatically by moon run.\nUse an explicit shell table in moonstone.toml for shell expressions. Setting it does not execute it or sync dependencies.\n\nExample:\n  moon manifest script set build --command 'lua build.lua'\n");
-    }
-    pub fn run(self: SetCommand, ctx: *router.Context) !void {
-        const script_name = if (self.positionals.len > 0) self.positionals[0] else return error.ScriptRequired;
-        const command = self.command orelse return error.MissingArgument;
-        var loaded = try load(ctx);
-        defer loaded.deinit(ctx.allocator);
-        const updated = try moonstone.project.manifest_tidy.setScript(ctx.allocator, loaded.source, script_name, command);
-        defer ctx.allocator.free(updated);
-        var validated = try moonstone.domain.manifest.MoonstoneToml.parse(ctx.allocator, updated);
-        defer validated.deinit(ctx.allocator);
-        try moonstone.project.manifest_editor.commitSource(ctx.io, updated);
-    }
-};
-
 pub const RemoveCommand = struct {
     pub const name = "remove";
     pub const description = "Remove one manifest script";

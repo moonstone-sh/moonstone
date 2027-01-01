@@ -3,8 +3,8 @@ set -euo pipefail
 
 source "${PROJECT_ROOT}/tests/scripts/lib/assert.sh"
 
-WORKDIR="/tmp/moonstone-contract-project-discovery"
-rm -rf "${WORKDIR}"
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
 mkdir -p "${WORKDIR}/parent/child/grandchild"
 cd "${WORKDIR}/parent"
 
@@ -15,8 +15,8 @@ cd child/grandchild
 list_output=$(moon list)
 assert_contains "${list_output}" "Project: discovery-test" "list discovers parent project"
 
-run_output=$(moon run missing 2>&1 || true)
-assert_contains "${run_output}" "script 'missing' is not declared in moonstone.toml" "run discovers parent project"
+run_output=$(moon run missing.lua 2>&1 || true)
+assert_contains "${run_output}" "moon run --list" "run discovers parent project"
 
 
 moon add inspect@3.1.3 --no-sync

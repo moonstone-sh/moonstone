@@ -34,11 +34,7 @@ pub fn assessMaterializerCapability(source_kind: []const u8) locked_pkg.Material
         std.mem.eql(u8, source_kind, "builtin") or
         std.mem.eql(u8, source_kind, "luarocks_src_rock") or
         std.mem.eql(u8, source_kind, "upstream_archive") or
-        std.mem.eql(u8, source_kind, "command") or
-        // A workspace member replays from the repository itself: its source is
-        // already on disk at the lock's workspace-relative `source`. Nothing
-        // has to be fetched, so this is the most replayable kind there is.
-        std.mem.eql(u8, source_kind, "workspace"))
+        std.mem.eql(u8, source_kind, "command"))
     {
         return .source_replay_supported;
     }
@@ -51,18 +47,9 @@ pub fn assessMaterializerCapability(source_kind: []const u8) locked_pkg.Material
 /// different target must create a new target realization explicitly rather
 /// than silently accepting a different artifact under the same lock entry.
 ///
-/// `link` and `path` are excluded by their `artifact_hash` placeholder, as
-/// before. A workspace member is excluded by `source_kind` instead: unlike
-/// `link`/`path`, `entry.artifact_hash` for a workspace member is not a
-/// value this function should be reasoning about at all -- `source_kind`
-/// is the field the lock actually carries "how is this obtained" in, and
-/// it is set to `"workspace"` exactly when this entry is one (see
-/// sync.zig's lock-entry construction).
+/// Only explicit path and link dependencies use local artifact placeholders.
 pub fn requiresExactArtifactHash(entry: *const LockEntry) bool {
-    return entry.artifact_hash.len > 0 and
-        !std.mem.eql(u8, entry.artifact_hash, "link") and
-        !std.mem.eql(u8, entry.artifact_hash, "path") and
-        !std.mem.eql(u8, entry.source_kind, "workspace");
+    return entry.artifact_hash.len > 0 and !candidate_mod.isLocalSourceHash(entry.artifact_hash);
 }
 
 /// A locked LuaRocks replay must retain the exact location that supplied the
@@ -125,15 +112,7 @@ pub fn ensureLockedArtifact(
     const exact_artifact_hash = if (requiresExactArtifactHash(entry)) entry.artifact_hash else "";
     const requested_artifact_hash: ?[]const u8 = if (exact_artifact_hash.len > 0) exact_artifact_hash else null;
     // 1. Check configured artifact providers / local store by hash.
-    // Same three-way exclusion as requiresExactArtifactHash above (which
-    // already gated exact_artifact_hash to "" for all three) -- workspace is
-    // excluded via entry.source_kind, not entry.artifact_hash, for the same
-    // reason given there.
-    if (exact_artifact_hash.len > 0 and
-        !std.mem.eql(u8, exact_artifact_hash, "link") and
-        !std.mem.eql(u8, exact_artifact_hash, "path") and
-        !std.mem.eql(u8, entry.source_kind, "workspace"))
-    {
+    if (exact_artifact_hash.len > 0) {
         const req = package_provider.ArtifactRequest{
             .name = entry.name,
             .version = entry.version,

@@ -6,7 +6,18 @@ runtime-aware project environments backed by a content-addressed store.
 
 ## Quick start
 
-Create a project, add packages, and synchronize its environment:
+For a trusted checkout with a committed lock, use the entry point from
+the project's README.
+
+```bash
+moon sync --locked
+moon run src/main.lua
+```
+
+`moon --help` shows the seven everyday commands. Use `moon --help all`
+for diagnostics, automation and administration.
+
+To start a new project and add dependencies, run these in an empty directory.
 
 ```bash
 moon init . --name my-app --kind script --interpreter lua@5.4
@@ -18,7 +29,7 @@ moon sync
 Run a script or invoke a command in the project environment:
 
 ```bash
-moon run dev
+moon run src/main.lua
 moon exec -- lua src/main.lua
 ```
 
@@ -26,14 +37,14 @@ Use `-C` or `--directory` to select a project from another directory:
 
 ```bash
 moon -C ./my-app sync
-moon --directory ./my-app run dev
+moon --directory ./my-app run src/main.lua
 ```
 
 Install runtimes separately from choosing the active one:
 
 ```bash
 moon add --global luajit@2.1
-moon set luajit@2.1
+moon use luajit@2.1
 moon store list --interpreters
 moon env
 ```
@@ -41,16 +52,16 @@ moon env
 `moon remove --global RUNTIME@VERSION` removes an unused installed runtime.
 It refuses removal while a known project or the global selection references it.
 
-Declared workspace children use the same commands: `moon --orbit NAME sync`,
-`moon --orbit NAME exec -- lua main.lua`, or `moon sync --all` for the root and
-its direct children. See [command workflows](docs/CLI_WORKFLOWS.md) for selection,
-links, store inspection, and installation lifecycle. See the [corrected 0.7.0 release notes](docs/releases/0.7.0.md) for the full
-command migration and reinstall instructions.
+Use `moon -C apps/server sync` or `moon -C apps/server exec -- lua main.lua`
+to work in another project. Each directory owns its dependencies and lock.
+Use explicit path dependencies for local libraries. See the
+[workspace migration guide](docs/orbit-migration.md) and
+[command workflows](docs/CLI_WORKFLOWS.md).
 
 ## Operational model
 
 - `moonstone.toml` is the project manifest. It declares metadata, the selected
-  Lua interpreter, dependencies, and optional `[scripts]` entries.
+  Lua interpreter and dependencies. Lua entry points live in project files.
 - `moonstone.lock` records the exact resolution, including package artifacts,
   hashes, target profiles, runtime ABI, and materialization details.
 - `[package].moonstone` in the manifest (e.g. `">=0.12"`) states the Moonstone
@@ -65,7 +76,7 @@ command migration and reinstall instructions.
 
 The store is shared; the environment is project-specific. Use Moonstone
 commands to change either one rather than editing `.moonstone/env/`, the store,
-or the lockfile by hand.
+or the lockfile by hand. See [sharing locks across platforms](docs/lock-portability.md).
 
 ## `run` and `exec`
 
@@ -73,10 +84,11 @@ or the lockfile by hand.
 sets the project environment, including executable and Lua module paths, before
 starting the command.
 
-`moon run <name>` selects a named entry in `[scripts]`, projects the same
-environment, and forwards arguments directly to the declared command. Shell
-expressions require an explicit `{ shell = "..." }` declaration. Keep substantial
-orchestration in Lua or ordinary script files. See [script arguments](docs/CLI_WORKFLOWS.md#script-arguments).
+Use the [typed Lua API](docs/LUA_API.md) to run tools, sync child projects and inspect locks from Lua.
+
+`moon run src/main.lua` runs a project-relative Lua file. Use `moon run --list`
+to discover conventional entry points. For a different project use
+`moon -C apps/www run scripts/build.lua`. See [migrating scripts](docs/CLI_WORKFLOWS.md#script-arguments).
 
 ## Runtime and ABI
 

@@ -8,6 +8,42 @@ const platform_target = @import("../../platform/target.zig");
 const options_mod = @import("../options.zig");
 const candidate_mod = @import("../candidate.zig");
 
+// Offline clients may read local file registries. RegistryClient uses the
+// root to select its transport, including for index, descriptor and blob reads.
+pub fn offlineRegistry(url: []const u8) bool {
+    const prefix = "file:///";
+    if (!std.mem.startsWith(u8, url, prefix)) return false;
+    const path = url[prefix.len..];
+    return path.len != 0 and path[0] != '/' and path[0] != '\\' and
+        !std.ascii.startsWithIgnoreCase(path, "%2f") and !std.ascii.startsWithIgnoreCase(path, "%5c");
+}
+
+fn localBlob(path: []const u8) bool {
+    return std.mem.indexOfScalar(u8, path, ':') == null and
+        !std.mem.startsWith(u8, path, "//") and !std.mem.startsWith(u8, path, "\\");
+}
+
+pub fn checkOfflineBlobs(desc: manifest.RemotePackageDescriptor, art: manifest.RemoteArtifact) !void {
+    if (!localBlob(art.url) or !localBlob(art.source_url)) return error.OfflineMode;
+    if (desc.source) |source| {
+        if (source.url) |url| if (!localBlob(url)) return error.OfflineMode;
+    }
+}
+
+test "offline resolution excludes network registries and file authorities" {
+    try std.testing.expect(offlineRegistry("file:///tmp/local%20registry"));
+    try std.testing.expect(offlineRegistry("file:///C:/registry"));
+    try std.testing.expect(!offlineRegistry("file://server/share"));
+    try std.testing.expect(!offlineRegistry("file:////server/share"));
+    try std.testing.expect(!offlineRegistry("https://registry.example"));
+    try std.testing.expect(!offlineRegistry("http://localhost"));
+    try std.testing.expect(!offlineRegistry("file:///%2fserver/share"));
+    try std.testing.expect(localBlob("../../blobs/b3/aa/fixture.tar.gz"));
+    try std.testing.expect(!localBlob("https://registry.example/blob"));
+    try std.testing.expect(!localBlob("//server/share/blob"));
+    try std.testing.expect(!localBlob("\\\\server\\share\\blob"));
+}
+
 pub fn resolve(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -20,41 +56,38 @@ pub fn resolve(
 ) !candidate_mod.ResolvedArtifact {
     // Coordinator handles local store check before calling this function.
     _ = index;
-    // Proceed directly to remote registry resolution.
-    // 1. Check remote registries unless offline
-    if (!options.offline) {
-        for (registries) |reg| {
-            if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
-            if (resolve_remote(allocator, io, pkg_name, version_range, reg.url, reg.token, options, env)) |res| {
-                const art = res.desc.artifact[res.artifact_idx];
-                return candidate_mod.Candidate{
-                    .name = try allocator.dupe(u8, res.desc.package.name),
-                    .version = try allocator.dupe(u8, res.desc.package.version),
-                    .kind = res.desc.package.kind,
-                    .artifact_hash = try allocator.dupe(u8, art.hash),
-                    .runtime = try allocator.dupe(u8, art.runtime),
-                    .runtime_artifact_hash = try allocator.dupe(u8, art.runtime_artifact_hash),
-                    .lua_abi = try allocator.dupe(u8, art.lua_abi),
-                    .lua_api = try allocator.dupe(u8, art.lua_api),
-                    .origin = .{
-                        .moonstone_registry = .{
-                            .url = try allocator.dupe(u8, reg.url),
-                            .token = if (reg.token) |t| try allocator.dupe(u8, t) else null,
-                            .descriptor_path = try allocator.dupe(u8, res.descriptor_path),
-                            .artifact_idx = res.artifact_idx,
-                        },
+    for (registries) |reg| {
+        if (options.offline and !offlineRegistry(reg.url)) continue;
+        if (!std.mem.eql(u8, reg.resolver, "moonstone")) continue;
+        if (resolve_remote(allocator, io, pkg_name, version_range, reg.url, reg.token, options, env)) |res| {
+            const art = res.desc.artifact[res.artifact_idx];
+            return candidate_mod.Candidate{
+                .name = try allocator.dupe(u8, res.desc.package.name),
+                .version = try allocator.dupe(u8, res.desc.package.version),
+                .kind = res.desc.package.kind,
+                .artifact_hash = try allocator.dupe(u8, art.hash),
+                .runtime = try allocator.dupe(u8, art.runtime),
+                .runtime_artifact_hash = try allocator.dupe(u8, art.runtime_artifact_hash),
+                .lua_abi = try allocator.dupe(u8, art.lua_abi),
+                .lua_api = try allocator.dupe(u8, art.lua_api),
+                .origin = .{
+                    .moonstone_registry = .{
+                        .url = try allocator.dupe(u8, reg.url),
+                        .token = if (reg.token) |t| try allocator.dupe(u8, t) else null,
+                        .descriptor_path = try allocator.dupe(u8, res.descriptor_path),
+                        .artifact_idx = res.artifact_idx,
                     },
-                    .remote_desc = res.desc,
-                    .registry_url = try allocator.dupe(u8, reg.url),
-                    .registry_token = if (reg.token) |t| try allocator.dupe(u8, t) else null,
-                    .descriptor_path = try allocator.dupe(u8, res.descriptor_path),
-                    .artifact_idx = res.artifact_idx,
-                };
-            } else |err| {
-                if (err == error.PackageNotFound) continue;
+                },
+                .remote_desc = res.desc,
+                .registry_url = try allocator.dupe(u8, reg.url),
+                .registry_token = if (reg.token) |t| try allocator.dupe(u8, t) else null,
+                .descriptor_path = try allocator.dupe(u8, res.descriptor_path),
+                .artifact_idx = res.artifact_idx,
+            };
+        } else |err| {
+            if (err == error.PackageNotFound) continue;
 
-                continue;
-            }
+            continue;
         }
     }
 
@@ -71,7 +104,7 @@ pub fn resolve_remote(
     options: options_mod.ResolveOptions,
     env: ?*std.process.Environ.Map,
 ) !candidate_mod.RemoteResolveResult {
-    if (options.offline) return error.PackageNotFound;
+    if (options.offline and !offlineRegistry(registry_url)) return error.PackageNotFound;
 
     var client = registry.RegistryClient.init(allocator, io, registry_url, token, env);
     client.on_event = options.on_event;
@@ -171,6 +204,7 @@ fn resolveFromCandidates(
         // 1. Try prebuilt match
         for (desc.artifact, 0..) |art, i| {
             if (artifactMatchesRuntimeAbi(desc.package.kind, art, options) and (std.mem.eql(u8, art.target, host) or std.mem.eql(u8, art.target, "any") or std.mem.eql(u8, art.target, "native"))) {
+                if (options.offline) try checkOfflineBlobs(desc, art);
                 const dp = try allocator.dupe(u8, c.descriptor);
                 return candidate_mod.RemoteResolveResult{ .desc = desc, .artifact_idx = i, .descriptor_path = dp };
             }
@@ -179,6 +213,7 @@ fn resolveFromCandidates(
         // 2. Try source fallback
         for (desc.artifact, 0..) |art, i| {
             if (artifactMatchesRuntimeAbi(desc.package.kind, art, options) and std.mem.eql(u8, art.target, "source")) {
+                if (options.offline) try checkOfflineBlobs(desc, art);
                 const dp = try allocator.dupe(u8, c.descriptor);
                 return candidate_mod.RemoteResolveResult{ .desc = desc, .artifact_idx = i, .descriptor_path = dp };
             }

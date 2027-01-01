@@ -26,9 +26,6 @@ version = "0.1.0"
 name = "lua"
 version = "5.4.7"
 
-[[orbits.member]]
-name = "child"
-path = "deep/nested/child"
 EOF
 
 cat <<EOF > deep/nested/child/moonstone.toml
@@ -43,41 +40,27 @@ version = "0.1.0"
 name = "luajit"
 version = "2.1.1783773675"
 
-[scripts]
-test-script = "luajit -e 'print(_VERSION)'"
 EOF
+mkdir -p deep/nested/child/scripts
+echo 'print(_VERSION)' > deep/nested/child/scripts/test-script.lua
 
 # Sync child explicitly against the local deterministic registry.
-moon --orbit child registry add moonstone "$MOONSTONE_REGISTRY_PATH" >/dev/null
-moon --orbit child sync
+moon -C deep/nested/child registry add moonstone "$MOONSTONE_REGISTRY_PATH" >/dev/null
+moon -C deep/nested/child sync
 
 echo "Testing explicit locked orbit sync..."
-moon --orbit child sync --locked
+moon -C deep/nested/child sync --locked
 
 echo "Testing that child uses luajit..."
-OUTPUT=$(moon --orbit child exec -- lua -e 'print(_VERSION)' 2>&1)
+OUTPUT=$(moon -C deep/nested/child exec -- lua -e 'print(_VERSION)' 2>&1)
 if [[ "$OUTPUT" != *"LuaJIT"* ]]; then
     echo "Fail: Expected luajit, got $OUTPUT"
     exit 1
 fi
 
-echo "Testing completions for orbit command..."
-OUTPUT=$(moon completions --complete "moon orbit ")
-if [[ "$OUTPUT" != *"list"* ]] || [[ "$OUTPUT" == *"exec"* ]] || [[ "$OUTPUT" == *"sync"* ]]; then
-    echo "Fail: Expected subcommands in moon orbit completions, got $OUTPUT"
-    exit 1
-fi
-
-echo "Testing completions for orbit run..."
-OUTPUT=$(moon completions --complete "moon --orbit ")
-if [[ "$OUTPUT" != *"child"* ]]; then
-    echo "Fail: Expected 'child' in orbit run completions, got $OUTPUT"
-    exit 1
-fi
-
-echo "Testing completions for scripts inside orbit..."
-OUTPUT=$(moon completions --complete "moon --orbit child run ")
-if [[ "$OUTPUT" != *"test-script"* ]]; then
+echo "Testing completions for scripts in the child project..."
+OUTPUT=$(moon completions --complete "moon -C deep/nested/child run ")
+if [[ "$OUTPUT" != *"scripts/test-script.lua"* ]]; then
     echo "Fail: Expected 'test-script' in script completions, got $OUTPUT"
     exit 1
 fi

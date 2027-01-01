@@ -46,6 +46,7 @@ jobs:
         run: |
           zig build test
           zig build test-cli
+          bash tests/scripts/test-sync-publication.sh
 
       - name: Verify self-managed uninstall and preservation
         run: bash tests/e2e/commands/self_lifecycle.sh

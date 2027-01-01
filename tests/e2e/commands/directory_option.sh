@@ -22,12 +22,11 @@ kind = "script"
 name = "lua"
 version = "5.4"
 abi = "5.4"
-
-[scripts]
-check = "lua scripts/check.lua"
 TOML
+mkdir -p "$WORKDIR/project/scripts"
+touch "$WORKDIR/project/scripts/check.lua"
 
 "$MOON_BIN" -C "$WORKDIR/project" manifest export --json | grep -q '"name":"directory-option-test"'
-"$MOON_BIN" --directory="$WORKDIR/project" manifest script list --json | grep -q '"name":"check"'
+"$MOON_BIN" --directory="$WORKDIR/project" run --list --json | grep -Fq '"scripts":["scripts/check.lua"]'
 
 echo "━━━ ✓ global directory option passed ━━━"

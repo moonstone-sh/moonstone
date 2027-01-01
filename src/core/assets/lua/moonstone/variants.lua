@@ -10,6 +10,35 @@
 -- `resolve` and `install` need the standard `io` and `package` libraries
 -- (Lua 5.1-5.5, LuaJIT).
 
+---@alias moonstone.LanguageTag "lua51"|"lua52"|"lua53"|"lua54"|"lua55"|"luajit"|"luau"
+---@alias moonstone.OsTag "linux"|"macos"|"windows"|"freebsd"
+---@alias moonstone.ArchTag "x86_64"|"aarch64"|"riscv64"
+---@alias moonstone.Tag moonstone.LanguageTag|moonstone.OsTag|moonstone.ArchTag
+---@alias moonstone.Family "lua"|"luajit"|"luau"
+---@alias moonstone.Level 51|52|53|54|55
+---@alias moonstone.Selection "variant"|"base"|"none"|"ambiguous"
+
+---A cross-target build may know the flavor without having a host runtime.
+---@class moonstone.Flavor
+---@field id string Language-architecture-OS identifier, e.g. lua54-aarch64-macos.
+---@field family moonstone.Family
+---@field level moonstone.Level LuaJIT and Luau report 51.
+---@field os moonstone.OsTag
+---@field arch moonstone.ArchTag
+
+---@class moonstone.Candidate
+---@field tags moonstone.Tag[] Ordered language, OS, architecture.
+
+---@class moonstone.Variant : moonstone.Candidate
+---@field stem string
+---@field ext string Includes the leading dot.
+
+---@alias moonstone.Specificity {[1]: integer, [2]: integer, [3]: integer}
+
+---@class moonstone.Variants
+---@field language_tags moonstone.LanguageTag[]
+---@field os_tags moonstone.OsTag[]
+---@field arch_tags moonstone.ArchTag[]
 local M = {}
 
 M.language_tags = { "lua51", "lua52", "lua53", "lua54", "lua55", "luajit", "luau" }
@@ -31,7 +60,7 @@ end
 --- Split a file name into its variant parts.
 --- Returns nil for an ordinary file, `false, message` for a malformed one.
 ---@param file_name string
----@return {stem: string, ext: string, tags: string[]}|nil|false variant
+---@return moonstone.Variant|nil|false variant
 ---@return string? message
 function M.parse(file_name)
   local base, ext = string.match(file_name, "^(.+)(%.[^.@/\\]+)$")
@@ -65,7 +94,9 @@ local function language_match(tag, flavor)
 end
 
 --- How specifically a parsed variant applies to a flavor, or nil.
----@return {[1]: integer, [2]: integer, [3]: integer}|nil
+---@param variant moonstone.Candidate
+---@param flavor moonstone.Flavor
+---@return moonstone.Specificity? score
 function M.match(variant, flavor)
   local spec = { 0, 0, 0 }
   for _, tag in ipairs(variant.tags) do
@@ -96,6 +127,12 @@ end
 --- Choose among a module's files. `candidates` are parsed variants;
 --- `has_base` says whether the untagged file exists.
 --- Returns "variant", index | "base" | "none" | "ambiguous", i, j.
+---@param candidates moonstone.Candidate[]
+---@param has_base boolean
+---@param flavor moonstone.Flavor
+---@return moonstone.Selection choice
+---@return integer? first One-based index for variant or ambiguous.
+---@return integer? second Second index for ambiguity.
 function M.select(candidates, has_base, flavor)
   local best, best_spec, have_best = nil, { 0, 0, 0 }, has_base
   for index, candidate in ipairs(candidates) do
@@ -119,7 +156,10 @@ end
 
 --- Every tag suffix that could match `flavor`, in canonical order. The
 --- searcher probes these instead of listing directories.
+---@param flavor moonstone.Flavor
+---@return string[] suffixes
 function M.suffixes(flavor)
+  ---@type (false|string)[]
   local languages = { false }
   if flavor.family == "lua" then
     languages[#languages + 1] = "lua" .. flavor.level
@@ -153,6 +193,10 @@ local pathsep = string.sub(package.config, 3, 3)
 --- Find the file `require(name)` should load for `flavor` on `path`.
 --- Returns the chosen file (nil when no variant applies; the plain file, if
 --- any, is then left to the standard searcher) or raises on ambiguity.
+---@param name string
+---@param flavor moonstone.Flavor
+---@param path? string Defaults to package.path.
+---@return string? filename
 function M.resolve(name, flavor, path)
   path = path or package.path
   local suffixes = M.suffixes(flavor)
@@ -190,10 +234,13 @@ local installed = false
 --- Add a searcher that loads flavor variants of a project's own modules.
 --- Dependencies need no searcher: `moon sync` already projected one file per
 --- module. Idempotent.
+---@param flavor? moonstone.Flavor Defaults to the current target.
 function M.install(flavor)
   if installed then return end
   installed = true
   flavor = flavor or require("moonstone.target")
+  -- Both names are needed across 5.1 and 5.2+.
+  ---@diagnostic disable-next-line: deprecated
   local searchers = package.searchers or package.loaders
   table.insert(searchers, 2, function(name)
     local file = M.resolve(name, flavor)

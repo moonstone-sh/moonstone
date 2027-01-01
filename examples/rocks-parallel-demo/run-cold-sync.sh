@@ -29,4 +29,4 @@ export XDG_CACHE_HOME="${demo_home}/xdg-cache"
 echo "Cold Moonstone home: ${MOONSTONE_HOME}"
 echo "Concurrent workers: ${jobs}"
 "${moon_bin}" sync --jobs "${jobs}" --progress "${progress}"
-"${moon_bin}" run verify -- --json
+"${moon_bin}" run src/verify.lua -- --json

@@ -64,3 +64,72 @@ jobs:
       - run: python tests/platform/packaged_lifecycle.py
       - run: bash tests/e2e/commands/runtime_commands.sh
       - run: bash tests/e2e/commands/self_lifecycle.sh
+
+  author-lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: '0.16.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: zig build
+      - run: python tests/platform/lock_replay.py --author portable-project
+      - run: python tests/platform/lock_replay.py --consume portable-project --expect x86_64-linux-gnu
+      - name: Check deferred edits and stale projections
+        run: |
+          export PATH="$PWD/zig-out/bin:$PATH"
+          bash tests/e2e/commands/deferred_dependencies.sh
+          # Seed LuaJIT in the same store before the offline interpreter switch.
+          moon init "$RUNNER_TEMP/jit" --name jit --no-git --no-sync --interpreter luajit@2.1
+          moon -C "$RUNNER_TEMP/jit" sync
+          bash tests/e2e/commands/sync_check_projection.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-project
+          path: portable-project/
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  replay-lock:
+    needs: author-lock
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            binary: x86_64-windows-gnu
+            profile: x86_64-windows-gnu
+          - os: macos-15
+            binary: native
+            profile: aarch64-macos
+          - os: macos-15-intel
+            binary: native
+            profile: x86_64-macos
+          - os: ubuntu-24.04-arm
+            binary: native
+            profile: aarch64-linux-gnu
+          # The musl CLI runs on Ubuntu. Linux runtime selection is GNU.
+          - os: ubuntu-latest
+            binary: x86_64-linux-musl
+            profile: x86_64-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: '0.16.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: zig build -Dtarget=${{ matrix.binary }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-project
+          path: portable-project
+      - run: python tests/platform/lock_replay.py --consume portable-project --expect ${{ matrix.profile }}

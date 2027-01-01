@@ -36,7 +36,7 @@ pub const remove_command = struct {
             \\  --runtime    Remove a custom installed runtime (requires --global)
             \\  --target <t> Select a runtime target to remove (requires --global)
             \\  --dev        Remove from dev-dependencies
-            \\  --no-sync Do not run moon sync
+            \\  --no-sync    Edit only moonstone.toml, leaving the lock and environment unchanged
             \\  --json       Emit newline-delimited JSON events
             \\
         , .{});
@@ -111,8 +111,7 @@ pub const remove_command = struct {
             defer project_root.deinit(allocator);
         }
 
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
+        const emitter = if (self.json) ctx.events(name) else null;
 
         if (self.global) {
             var link_count: usize = 0;
@@ -155,7 +154,7 @@ pub const remove_command = struct {
             const parsed = try moonstone.domain.package_spec.parsePackageSpec(allocator, spec);
             defer parsed.deinit(allocator);
             if (std.mem.eql(u8, moonstone.domain.package_spec.canonicalOfficialRuntime(parsed.name), moonstone.domain.package_spec.canonicalOfficialRuntime(mt.runtimeName()))) {
-                ctx.error_detail = .{ .message = .{ .msg = "This is the selected project runtime. Use `moon set RUNTIME@VERSION` to select its replacement; removal never chooses a fallback." } };
+                ctx.error_detail = .{ .message = .{ .msg = "This is the selected project runtime. Use `moon use RUNTIME@VERSION` to select its replacement; removal never chooses a fallback." } };
                 return error.RuntimeStillSelected;
             }
         };
@@ -203,15 +202,16 @@ pub const remove_command = struct {
             const serialized_manifest = try moonstone.project.manifest_editor.commit(allocator, io, &mt);
             defer allocator.free(serialized_manifest);
 
-            if (emitter) |e| {
-                try e.terminate(io, name, "ok", .{ .removed = removed_list.items, .env_regenerated = !self.no_sync });
-            } else {
-                try stdout.print("Removed {d} dependencies from {s}.\n", .{ removed_count, toml_path });
-            }
-
             if (!self.no_sync) {
                 const install = @import("sync.zig").sync_command{ .json = self.json };
                 try install.run(ctx);
+            }
+            if (emitter) |e| {
+                try e.terminate(io, name, "ok", .{ .removed = removed_list.items, .env_regenerated = !self.no_sync });
+            } else {
+                const noun = if (removed_count == 1) "dependency" else "dependencies";
+                try stdout.print("Removed {d} {s} from {s}.\n", .{ removed_count, noun, toml_path });
+                if (self.no_sync) try stdout.print("Run `moon sync` to update the lock and environment.\n", .{});
             }
         } else {
             if (emitter) |e| {

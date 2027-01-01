@@ -46,6 +46,7 @@ pub const ResolutionProfile = struct {
     runtime: []const u8,
     lua_abi: ?[]const u8 = null,
 
+    requirements_hash: ?[]const u8 = null,
     packages: []ProfilePackageRef = &.{},
     edges: []DependencyEdge = &.{},
 
@@ -54,6 +55,7 @@ pub const ResolutionProfile = struct {
         allocator.free(self.target);
         allocator.free(self.runtime);
         if (self.lua_abi) |abi| allocator.free(abi);
+        if (self.requirements_hash) |hash| allocator.free(hash);
         for (self.packages) |p| p.deinit(allocator);
         if (self.packages.len > 0) allocator.free(self.packages);
         for (self.edges) |e| e.deinit(allocator);
@@ -72,6 +74,7 @@ pub const ResolutionProfile = struct {
             .target = try allocator.dupe(u8, self.target),
             .runtime = try allocator.dupe(u8, self.runtime),
             .lua_abi = if (self.lua_abi) |abi| try allocator.dupe(u8, abi) else null,
+            .requirements_hash = if (self.requirements_hash) |hash| try allocator.dupe(u8, hash) else null,
             .packages = new_pkgs,
             .edges = new_edges,
         };

@@ -16,7 +16,7 @@
     "script": {
       "type": "object", "additionalProperties": false,
       "required": ["name", "command"],
-      "properties": { "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" }, "command": { "type": "string", "minLength": 1 } },
+      "properties": { "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" }, "command": { "type": "string", "minLength": 1 }, "shell": { "type": "boolean" }, "platform": { "type": ["string", "null"] } },
       "x-lua-name": "MoonstoneScriptV1"
     },
     "tidy": {

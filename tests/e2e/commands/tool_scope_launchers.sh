@@ -5,8 +5,8 @@ set -euo pipefail
 #
 # - Its libraries stay in its own scope: nothing of the tool's closure is
 #   projected into the project's share/lua (hosts such as Neovim read that tree).
-# - env/bin/<tool> applies the tool's scope itself, so a plain `moon run`
-#   command, a shell script calling several tools, an editor, or a shell with
+# - env/bin/<tool> applies the tool's scope itself, so a Lua file,
+#   a shell script calling several tools, an editor, or a shell with
 #   env/bin on PATH all run it with the right modules and interpreter, even
 #   with no `moon` on PATH.
 # - A tool locked to another interpreter than the project's keeps it (the
@@ -116,12 +116,6 @@ new_project() {
     (cd "${dir}" && "${MOON_BIN}" set "${interpreter}" --no-sync)
     (cd "${dir}" && "${MOON_BIN}" registry add local "file://${REGISTRY}")
     (cd "${dir}" && "${MOON_BIN}" add "local:example/greeter@1.0.0" --tool --jobs 1)
-    cat >> "${dir}/moonstone.toml" <<'EOF'
-
-[scripts]
-greet = "greeter"
-twice = { shell = "greeter && greeter" }
-EOF
 }
 
 expect_greeting() {
@@ -129,9 +123,10 @@ expect_greeting() {
     [[ "${output}" == "hello from scoped_lib on Lua ${version}" ]] || fail "${label}: got '${output}'"
 }
 
-# `moon run` prints a "> <script>" header before the script's own output.
+# The Lua caller inherits the project PATH and invokes the scoped launcher.
 run_output() {
-    (cd "$1" && "${MOON_BIN}" run "$2") | grep -v -e '^> ' -e '^$'
+    printf 'assert(os.execute("%s"))\n' "$2" > "$1/call.lua"
+    (cd "$1" && "${MOON_BIN}" run call.lua)
 }
 
 clean_env() {
@@ -171,16 +166,15 @@ fi
 
 echo "━━━ every moon entry point agrees ━━━"
 expect_greeting "moon exec" "$(cd "${SAME}" && "${MOON_BIN}" exec -- greeter)" 5.4
-expect_greeting "moon run (plain)" "$(run_output "${SAME}" greet)" 5.4
-[[ "$(run_output "${SAME}" twice | sort -u)" == "hello from scoped_lib on Lua 5.4" ]] \
-    || fail "moon run (shell, two calls) did not reach the tool's scope"
+expect_greeting "moon run (plain)" "$(run_output "${SAME}" greeter)" 5.4
+[[ "$(run_output "${SAME}" "greeter && greeter" | sort -u)" == "hello from scoped_lib on Lua 5.4" ]] \
+    || fail "Lua caller (two calls) did not reach the tool's scope"
 
-echo "━━━ moon run applies the scope itself (as on Windows, without launchers) ━━━"
+echo "━━━ moon exec applies the scope itself (as on Windows, without launchers) ━━━"
 TARGET="$(sed -n "s/^exec '\(.*\)' \"\$@\"\$/\1/p" "${LAUNCHER}")"
 [[ -x "${TARGET}" ]] || fail "could not read the launcher's target"
 rm "${LAUNCHER}"
 ln -s "${TARGET}" "${LAUNCHER}"
-expect_greeting "moon run, plain link" "$(run_output "${SAME}" greet)" 5.4
 expect_greeting "moon exec, plain link" "$(cd "${SAME}" && "${MOON_BIN}" exec -- greeter)" 5.4
 (cd "${SAME}" && "${MOON_BIN}" sync >/dev/null)
 [[ -f "${LAUNCHER}" && ! -L "${LAUNCHER}" ]] || fail "moon sync did not restore the launcher"
@@ -189,7 +183,7 @@ echo "━━━ project on LuaJIT: the tool keeps lua@5.4.7 ━━━"
 OTHER="${WORKDIR}/other"
 new_project "${OTHER}" luajit@2.1
 expect_greeting "isolated, direct" "$(clean_env "${OTHER}/.moonstone/env/bin/greeter")" 5.4
-expect_greeting "isolated, moon run" "$(run_output "${OTHER}" greet)" 5.4
+expect_greeting "isolated, moon exec" "$(cd "${OTHER}" && "${MOON_BIN}" exec -- greeter)" 5.4
 # The synthetic LuaJIT only answers the runtime probe, so check the
 # projection: the project's lua is still LuaJIT's (and the greeter above could
 # only print "Lua 5.4" on its own interpreter).
@@ -232,8 +226,6 @@ name = "linked-tool"
 constraint = "link:linked-tool"
 role = "tool"
 
-[scripts]
-hello = "linked-tool"
 TOML
 (cd "${LINKED_APP}" && "${MOON_BIN}" sync >/dev/null)
 if find "${LINKED_APP}/.moonstone/env/share/lua" -name 'main.lua' | grep -q .; then
@@ -241,7 +233,9 @@ if find "${LINKED_APP}/.moonstone/env/share/lua" -name 'main.lua' | grep -q .; t
 fi
 expected="hello from linked tool on Lua 5.4"
 [[ "$(cd "${LINKED_APP}" && "${MOON_BIN}" exec -- linked-tool)" == "${expected}" ]] || fail "linked tool via moon exec"
-[[ "$(run_output "${LINKED_APP}" hello)" == "${expected}" ]] || fail "linked tool via moon run"
+# The synthetic LuaJIT cannot execute scripts. Check the linked tool from
+# an explicitly invoked shell in the project environment.
+[[ "$(cd "${LINKED_APP}" && "${MOON_BIN}" exec -- sh -c linked-tool)" == "${expected}" ]] || fail "linked tool via project shell"
 [[ "$(cd / && clean_env "${LINKED_APP}/.moonstone/env/bin/linked-tool")" == "${expected}" ]] \
     || fail "linked tool run directly did not use its own lua@5.4.7"
 

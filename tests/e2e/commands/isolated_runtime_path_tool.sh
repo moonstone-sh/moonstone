@@ -58,8 +58,6 @@ name = "linked-tool"
 constraint = "link:linked-tool"
 role = "tool"
 
-[scripts]
-hello = 'lua -e "print(\"hello from app\")"'
 TOML
 
 # Sync must resolve and materialize the tool's isolated lua@5.4.6 runtime.

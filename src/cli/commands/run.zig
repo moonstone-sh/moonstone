@@ -2,197 +2,168 @@ const std = @import("std");
 const moonstone = @import("moonstone");
 const ndjson = @import("ndjson.zig");
 const router = @import("../router.zig");
-const command_mod = @import("command.zig");
 
 pub const RunCommand = struct {
     pub const name = "run";
-    pub const description = "Run a named script from moonstone.toml";
+    pub const description = "Run a project-relative Lua file";
+    pub const forward_after_path = true;
 
     positionals: []const []const u8 = &.{},
-    prod: bool = false,
-    dev: bool = true,
-    interpreter: ?[]const u8 = null,
+    list: bool = false,
     json: bool = false,
 
     pub fn printHelp(stdout: *std.Io.Writer) !void {
         try stdout.writeAll(
-            \\Usage: moon run <script-name> [-- [args...]]
+            \\Usage: moon run <path.lua> [--] [args...]
+            \\       moon run --list [--json]
             \\
-            \\Run a named command from moonstone.toml inside the project environment.
-            \\Plain commands forward arguments automatically on every platform.
-            \\Use { shell = "..." } for explicit host-shell expressions.
+            \\Run a Lua file from the project root with the project's interpreter.
+            \\After the path, an optional -- is consumed and all other arguments
+            \\pass directly to Lua. Use -- -- to forward a literal leading --.
+            \\Named [scripts] commands have moved to explicit Lua files.
+            \\Use moon exec -- <command> for other executables.
             \\
-            \\Flags:
-            \\  --prod           Exclude development dependencies
-            \\  --dev            Include development dependencies (default)
-            \\  --interpreter <i> Override interpreter
-            \\  --json           Emit newline-delimited JSON events
+            \\  --list    List src/main.lua and Lua files under scripts/ in sorted order
+            \\  --json    Emit NDJSON discovery events with --list
+            \\
+            \\Example: moon run scripts/check.lua --verbose
             \\
         );
     }
 
     pub fn complete(args: []const []const u8, ctx: *router.Context) anyerror![]const []const u8 {
-        const current = if (args.len > 0) args[args.len - 1] else "";
-        if (std.mem.startsWith(u8, current, "--")) return &.{};
+        if (args.len > 1) return &.{};
+        const root = moonstone.project.discovery.findRoot(ctx.allocator, ctx.io, ctx.working_directory orelse ".") catch return &.{};
+        defer root.deinit(ctx.allocator);
+        return discover(ctx, root.path, if (args.len == 0) "" else args[0]);
+    }
 
-        const content = std.Io.Dir.cwd().readFileAlloc(ctx.io, "moonstone.toml", ctx.allocator, std.Io.Limit.limited(1024 * 1024)) catch return &.{};
-        defer ctx.allocator.free(content);
-        var mt = moonstone.domain.manifest.MoonstoneToml.parse(ctx.allocator, content) catch return &.{};
-        defer mt.deinit(ctx.allocator);
-
-        var list = std.ArrayList([]const u8).empty;
-        for (mt.scripts.items) |script| {
-            const script_name = script.name;
-            if (current.len == 0 or std.mem.startsWith(u8, script_name, current)) {
-                try list.append(ctx.allocator, try ctx.allocator.dupe(u8, script_name));
-            }
+    fn fail(self: RunCommand, ctx: *router.Context, message: []const u8) !void {
+        if (self.json) {
+            var emitter = ndjson.Emitter.init(ctx.allocator, ctx.stdout, name);
+            try emitter.fail(ctx.io, name, "InvalidScript", .{ .message = message });
+        } else {
+            try ctx.stderr.print("Error: {s}\n", .{message});
+            try ctx.stderr.flush();
         }
-        return list.toOwnedSlice(ctx.allocator);
+        return error.AlreadyReported;
     }
 
     pub fn run(self: RunCommand, ctx: *router.Context) !void {
         const allocator = ctx.allocator;
         const io = ctx.io;
-        const stdout = ctx.stdout;
-        const env = ctx.env;
+        if (self.list and self.positionals.len != 0) return self.fail(ctx, "--list does not take a script path.");
+        if (!self.list and self.json) return self.fail(ctx, "Use --json with --list. Place script flags after the Lua path.");
+        if (!self.list and self.positionals.len == 0) return self.fail(ctx, "Provide a project-relative .lua file or use moon run --list.");
 
-        const start_path = ctx.working_directory orelse ".";
-        const project_root = try moonstone.project.discovery.enterRoot(allocator, io, start_path);
-        defer project_root.deinit(allocator);
-
-        var emitter_obj = if (self.json) ndjson.Emitter.init(allocator, stdout, name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
-
-        if (self.positionals.len == 0) {
-            if (emitter) |e| {
-                try e.fail(io, "args", "error.ScriptRequired", .{});
-                return command_mod.CommonError.AlreadyReported;
-            } else {
-                try stdout.print("Error: script name required.\n", .{});
-                return error.ScriptRequired;
-            }
-        }
-        const s_name = self.positionals[0];
-        const script_args = self.positionals[1..];
-
-        if (emitter) |e| {
-            try e.emit(io, .START, name, "begin", .{ .script = s_name, .args = script_args });
+        const root = try moonstone.project.discovery.enterRoot(allocator, io, ctx.working_directory orelse ".");
+        defer root.deinit(allocator);
+        if (self.list) {
+            const paths = try discover(ctx, root.path, "");
+            defer freePaths(allocator, paths);
+            if (self.json) {
+                var emitter = ndjson.Emitter.init(allocator, ctx.stdout, name);
+                try emitter.emit(io, .START, name, "begin", .{});
+                try emitter.terminate(io, name, "ok", .{ .scripts = paths });
+            } else for (paths) |path| try ctx.stdout.print("{s}\n", .{path});
+            return;
         }
 
-        const content = try std.Io.Dir.cwd().readFileAlloc(io, "moonstone.toml", allocator, std.Io.Limit.limited(1024 * 1024));
-        defer allocator.free(content);
+        const script = self.positionals[0];
+        if (!std.mem.endsWith(u8, script, ".lua")) return self.fail(ctx, "moon run no longer executes named [scripts] or shell tasks. Pass a Lua file, e.g. moon run scripts/build.lua, or use moon exec -- <command>.");
+        if (!validRelative(script)) return self.fail(ctx, "Use a project-relative .lua path without '..'.");
+        if (!try isProjectFile(allocator, io, root.path, script)) return self.fail(ctx, "Expected an existing .lua file inside this project. Use moon run --list to discover scripts.");
 
-        var mt = try moonstone.domain.manifest.MoonstoneToml.parse(allocator, content);
-        defer mt.deinit(allocator);
-
-        if (mt.findScript(s_name) == null) {
-            if (ctx.error_detail) |*old| old.deinit(allocator);
-            ctx.error_detail = .{ .script_not_found = .{ .name = try allocator.dupe(u8, s_name) } };
-            return error.ScriptNotFound;
-        }
-
-        if (emitter == null) {
-            try stdout.print("> {s}\n\n", .{s_name});
-            try stdout.flush();
-        }
-
-        var run_env = if (ctx.working_directory != null)
-            try moonstone.project.run_env.get_run_env_at_root(allocator, io, project_root.path, env)
-        else
-            try moonstone.project.run_env.get_run_env(allocator, io, ".", env);
-        defer run_env.deinit();
-
-        // A plain script runs its first word the way `moon exec` would, so a
-        // tool gets its own scope here too (POSIX launchers already carry it;
-        // this covers Windows and keeps both entry points identical). A
-        // command that does not parse is left to the executor, which reports
-        // it with its own guidance.
-        if (mt.findScript(s_name)) |script| if (!script.shell) {
-            if (moonstone.domain.script.commandArgv(allocator, script.command)) |command| {
-                defer moonstone.domain.script.freeArgv(allocator, command);
-                const exec_cmd = @import("exec.zig");
-                try exec_cmd.applyBinScopeEnv(allocator, io, &run_env, project_root.path, "bin-runtime", command[0]);
-                try exec_cmd.applyBinScopeEnv(allocator, io, &run_env, project_root.path, "bin-deps", command[0]);
-            } else |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => {},
-            }
+        const editor = moonstone.project.manifest_editor;
+        var project = try editor.load(allocator, io, std.Io.Limit.limited(editor.default_limit));
+        defer project.deinit(allocator);
+        var env = moonstone.project.run_env.forProjectFile(allocator, io, root.path, ctx.env, &project.manifest) catch |err| switch (err) {
+            error.NoActiveEnvironment => return self.fail(ctx, "This project has no usable environment. Run moon sync."),
+            error.StaleProjectRuntime => return self.fail(ctx, "The installed interpreter differs from moonstone.toml. Run moon sync."),
+            else => return err,
         };
-
-        const result = moonstone.project.script_executor.run(allocator, io, &mt, s_name, script_args, .{
-            .environ_map = &run_env.env_map,
-        }) catch |err| {
-            if (emitter) |e| {
-                try e.fail(io, s_name, @errorName(err), .{});
-                return command_mod.CommonError.AlreadyReported;
-            }
-            if (err == error.ScriptRequiresExplicitShell or err == error.ScriptArgumentsForwardAutomatically) {
-                try stdout.writeAll("Plain scripts forward arguments automatically. Remove \"$@\"/%* from ordinary commands; put shell expressions in { shell = \"...\" }.\n");
-            }
-            try stdout.print("Error: script '{s}' failed: {s}\n", .{ s_name, @errorName(err) });
-            return err;
-        };
-        switch (result) {
-            .success => {},
-            .exit_code => |code| std.process.exit(code),
-            .signaled => return error.ScriptTerminated,
+        defer env.deinit();
+        const lua = try moonstone.platform.executable.resolveInDirectory(allocator, io, env.bin_path, "lua") orelse return self.fail(ctx, "Project Lua runtime missing. Run moon sync.");
+        defer allocator.free(lua);
+        const argv = try allocator.alloc([]const u8, self.positionals.len + 2);
+        defer allocator.free(argv);
+        argv[0] = lua;
+        argv[1] = "--";
+        @memcpy(argv[2..], self.positionals);
+        try ctx.stdout.flush();
+        if (comptime std.process.can_replace) {
+            return std.process.replace(io, .{ .argv = argv, .environ_map = &env.env_map });
         }
-
-        if (emitter) |e| {
-            try e.terminate(io, name, "ok", .{ .script = s_name, .args = script_args });
+        var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env.env_map });
+        switch (try child.wait(io)) {
+            .exited => |code| if (code != 0) std.process.exit(@intCast(code)),
+            else => return error.ScriptTerminated,
         }
     }
 };
 
-test "RunCommand script name completions use the dotted-key-safe grammar" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
+fn validRelative(path: []const u8) bool {
+    if (std.fs.path.isAbsoluteWindows(path) or std.mem.indexOfScalar(u8, path, ':') != null) return false;
+    var parts = std.mem.tokenizeAny(u8, path, "/\\");
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.writeFile(io, "moonstone.toml",
-        \\[project]
-        \\name = "meteorite"
-        \\version = "0.1.0"
-        \\
-        \\manifest_version = 2
-        \\[scripts]
-        \\bench-fast = "lua bench/fast.lua"
-        \\bench-slow = "lua bench/slow.lua"
-        \\test-unit = "lua test/unit.lua"
-    );
-
-    const old_cwd = try std.process.currentPath(allocator);
-    defer allocator.free(old_cwd);
-
-    try tmp.dir.setAsCwd(io);
-    defer std.process.setCurrentPath(old_cwd) catch {};
-
-    var env_map = std.process.Environ.Map.init(allocator);
-    defer env_map.deinit();
-
-    var ctx = router.Context{
-        .allocator = allocator,
-        .io = io,
-        .env = &env_map,
-        .stdout = undefined,
-        .stderr = undefined,
+fn isProjectFile(allocator: std.mem.Allocator, io: std.Io, root: []const u8, path: []const u8) !bool {
+    const resolved = std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
     };
+    defer allocator.free(resolved);
+    if (!std.mem.startsWith(u8, resolved, root) or resolved.len <= root.len) return false;
+    if (root[root.len - 1] != std.fs.path.sep and resolved[root.len] != std.fs.path.sep) return false;
+    return (try std.Io.Dir.cwd().statFile(io, resolved, .{})).kind == .file;
+}
 
-    const comps = try RunCommand.complete(&.{"bench"}, &ctx);
-    defer {
-        for (comps) |c| allocator.free(c);
-        allocator.free(comps);
-    }
+fn freePaths(allocator: std.mem.Allocator, paths: []const []const u8) void {
+    for (paths) |path| allocator.free(path);
+    allocator.free(paths);
+}
 
-    try std.testing.expectEqual(@as(usize, 2), comps.len);
-    var found_fast = false;
-    var found_slow = false;
-    for (comps) |c| {
-        if (std.mem.eql(u8, c, "bench-fast")) found_fast = true;
-        if (std.mem.eql(u8, c, "bench-slow")) found_slow = true;
+fn byPath(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+fn discover(ctx: *router.Context, root: []const u8, prefix: []const u8) ![]const []const u8 {
+    const allocator = ctx.allocator;
+    var paths = std.ArrayList([]const u8).empty;
+    errdefer {
+        for (paths.items) |path| allocator.free(path);
+        paths.deinit(allocator);
     }
-    try std.testing.expect(found_fast);
-    try std.testing.expect(found_slow);
+    const main = "src/main.lua";
+    const absolute = try std.fs.path.join(allocator, &.{ root, main });
+    defer allocator.free(absolute);
+    if (std.mem.startsWith(u8, main, prefix) and try isProjectFile(allocator, ctx.io, root, absolute))
+        try paths.append(allocator, try allocator.dupe(u8, main));
+    var project = try std.Io.Dir.cwd().openDir(ctx.io, root, .{});
+    defer project.close(ctx.io);
+    var dir = project.openDir(ctx.io, "scripts", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return paths.toOwnedSlice(allocator),
+        else => return err,
+    };
+    defer dir.close(ctx.io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(ctx.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".lua")) continue;
+        const path = try std.fmt.allocPrint(allocator, "scripts/{s}", .{entry.path});
+        if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, path, std.fs.path.sep, '/');
+        if (std.mem.startsWith(u8, path, prefix) and validRelative(path)) {
+            try paths.append(allocator, path);
+        } else allocator.free(path);
+    }
+    std.mem.sort([]const u8, paths.items, {}, byPath);
+    return paths.toOwnedSlice(allocator);
+}
+
+test "run rejects absolute paths and parent components on either platform" {
+    for ([_][]const u8{ "/tmp/a.lua", "C:\\a.lua", "../a.lua", "scripts/../a.lua", "..\\a.lua" }) |path|
+        try std.testing.expect(!validRelative(path));
+    try std.testing.expect(validRelative("scripts/nested/test file.lua"));
 }

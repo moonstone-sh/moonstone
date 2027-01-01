@@ -148,6 +148,7 @@ fn appendRegistryCompletions(allocator: std.mem.Allocator, payload: []const u8, 
 /// Command-specific data passed through WorkerContext.cmd_data.
 const AddWorkData = struct {
     cmd: add_command,
+    backend: ?progress_runtime.ProgressBackend = null,
     ctx: *router.Context,
     error_detail: ?@import("command.zig").CliErrorDetail = null,
 };
@@ -156,7 +157,10 @@ const AddWorkData = struct {
 /// sending progress events through the queue.
 fn addWorker(wctx: *progress_runtime.WorkerContext) anyerror!void {
     const data: *AddWorkData = @ptrCast(@alignCast(wctx.cmd_data orelse return error.WorkerMissingData));
-    data.cmd.runImpl(data.ctx, .{ .queue = wctx }) catch |err| {
+    const previous = data.ctx.cancellation;
+    data.ctx.cancellation = wctx.cancel;
+    defer data.ctx.cancellation = previous;
+    data.cmd.runImpl(data.ctx, data.backend orelse .{ .queue = wctx }) catch |err| {
         if (data.ctx.error_detail) |detail| {
             data.error_detail = detail;
             data.ctx.error_detail = null;
@@ -215,7 +219,7 @@ pub const add_command = struct {
             \\  --dry-run        Show what would be added without modifying files
             \\  --offline        Do not access network
             \\  --prefer-local   Prefer local candidates over remote
-            \\  --no-sync        Do not run sync after adding
+            \\  --no-sync        Edit only moonstone.toml, leaving the lock and environment unchanged
             \\  --update         Re-resolve during the follow-up sync
             \\  --jobs <N>       Limit workers used by the follow-up sync
             \\  --progress <mode>  Follow-up sync output: auto, fancy, or plain
@@ -316,7 +320,7 @@ pub const add_command = struct {
             }).run(ctx);
         }
         if (self.runtime or self.target != null or self.registry != null) {
-            ctx.error_detail = .{ .message = .{ .msg = "Runtime installation options require `moon add --global [--runtime] PACKAGE@VERSION`. Use `moon set` to select the project runtime." } };
+            ctx.error_detail = .{ .message = .{ .msg = "Runtime installation options require `moon add --global [--runtime] PACKAGE@VERSION`. Use `moon use` to select the project runtime." } };
             return error.InvalidArgument;
         }
         if (self.json and self.progress_arg != null) return error.InvalidOutputMode;
@@ -329,23 +333,25 @@ pub const add_command = struct {
                 return error.InvalidOutputMode;
             }
         }
-        if (self.json) {
-            return self.runImpl(ctx, .{ .direct = ctx.stdout });
-        }
-
-        if (self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "plain")) {
-            return self.runImpl(ctx, .{ .direct = ctx.stderr });
-        }
-
-        const force_fancy = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "fancy");
-        if (!force_fancy and (ctx.env.get("CI") != null or ctx.env.get("MOONSTONE_NO_PROGRESS") != null)) {
-            return self.runImpl(ctx, .{ .direct = ctx.stderr });
-        }
-
-        var data = AddWorkData{ .cmd = self, .ctx = ctx };
-        progress_runtime.runWithProgress(ctx.io, ctx.stderr, ctx.allocator, ctx.env, addWorker, &data) catch |err| {
-            if (data.error_detail) |detail| {
-                ctx.error_detail = detail;
+        const forced = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "fancy");
+        const plain = self.progress_arg != null and std.mem.eql(u8, self.progress_arg.?, "plain");
+        const show_ui = !self.json and !plain and (forced or (ctx.env.get("CI") == null and ctx.env.get("MOONSTONE_NO_PROGRESS") == null));
+        var data = AddWorkData{ .cmd = self, .ctx = ctx, .backend = if (show_ui) null else .{ .direct = if (self.json) ctx.stdout else ctx.stderr } };
+        ctx.sync_stage = "add";
+        ctx.published_count = 0;
+        progress_runtime.runWorker(ctx.io, ctx.stderr, ctx.allocator, ctx.env, addWorker, &data, show_ui) catch |err| {
+            if (data.error_detail) |detail| ctx.error_detail = detail;
+            if (err == error.Cancelled or err == error.Canceled) {
+                if (self.json) {
+                    const events = ctx.events(name);
+                    if (!events.finished) try events.fail(ctx.io, name, "error.Cancelled", .{
+                        .error_name = "Cancelled",
+                        .stage = ctx.sync_stage,
+                        .published = ctx.published_count,
+                        .retry = "Check moonstone.toml before retrying moon add.",
+                    });
+                }
+                return error.Cancelled;
             }
             return err;
         };
@@ -374,8 +380,7 @@ pub const add_command = struct {
         const project_root = try moonstone.project.discovery.enterRoot(allocator, io, ".");
         defer project_root.deinit(allocator);
 
-        var emitter_obj = if (self.json) @import("ndjson.zig").Emitter.init(allocator, stdout, name) else null;
-        const emitter = if (emitter_obj) |*e| e else null;
+        const emitter = if (self.json) ctx.events(name) else null;
 
         const toml_path = "moonstone.toml";
         const lock_path = "moonstone.lock";
@@ -394,7 +399,7 @@ pub const add_command = struct {
         const original_toml = try allocator.dupe(u8, toml_content);
         defer allocator.free(original_toml);
 
-        const original_lock = std.Io.Dir.cwd().readFileAlloc(io, lock_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| blk: {
+        const original_lock = if (self.no_sync) null else std.Io.Dir.cwd().readFileAlloc(io, lock_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| blk: {
             if (err == error.FileNotFound) break :blk null;
             return err;
         };
@@ -404,7 +409,7 @@ pub const add_command = struct {
         defer mt.deinit(allocator);
 
         if (mt.runtimeName().len == 0) {
-            ctx.error_detail = .{ .message = .{ .msg = "moonstone.toml is missing [interpreter]. Run `moon set lua@5.4` or `moon set luajit@2.1` to select one." } };
+            ctx.error_detail = .{ .message = .{ .msg = "moonstone.toml is missing [interpreter]. Run `moon use lua@5.4` or `moon use luajit@2.1` to select one." } };
             return error.MissingRuntime;
         }
 
@@ -509,7 +514,7 @@ pub const add_command = struct {
             .build_env = build_env,
         }, env) catch |err| {
             if (err == error.NoCompatibleCandidateFound or err == error.PackageNotFound or err == error.FileNotFound) {
-                ctx.error_detail = .{ .message = .{ .msg = "Moonstone requires an active Lua runtime for this command.\nPlease run `moon set lua@5.4` or `moon set luajit@2.1` to select one." } };
+                ctx.error_detail = .{ .message = .{ .msg = "Moonstone requires an active Lua runtime for this command.\nPlease run `moon use lua@5.4` or `moon use luajit@2.1` to select one." } };
                 return error.MissingRuntime;
             }
             return err;
@@ -804,7 +809,7 @@ pub const add_command = struct {
             const resolved_art = entry.value_ptr.*;
             const v_str = resolved_art.version;
 
-            if (!self.json) backend.status("add-materialize", "Materializing [{d}/{d}] {s}@{s}...", .{
+            if (!self.json and !self.no_sync) backend.status("add-materialize", "Materializing [{d}/{d}] {s}@{s}...", .{
                 materialize_index,
                 materialize_total,
                 pkg_name,
@@ -899,12 +904,6 @@ pub const add_command = struct {
                         kinds_len += 1;
                     },
                     .artifact_hash => {},
-                    // A workspace member is located by the orbit declaration,
-                    // not by any resolver kind in this list. There is nothing
-                    // to add to the fallback order: if the name still names a
-                    // member at resolve time it resolves locally, and if it
-                    // does not, the ordinary kinds below apply.
-                    .workspace => {},
                 }
             }
 
@@ -948,6 +947,35 @@ pub const add_command = struct {
             var resolved = resolved_opt.?;
             defer resolved.deinit(allocator);
 
+            // Update manifest for explicit dependencies
+            if (is_explicit) {
+                const range_prefix = blk: {
+                    if (self.save_exact) break :blk "";
+                    if (self.save_tilde) break :blk "~";
+                    break :blk "^";
+                };
+                // Store the dependency as a [[dependencies]] entry with an explicit
+                // registry identity and constraint. The constraint is always just
+                // the version (e.g. "^1.3.2-1"), never the full spec.
+                const final_ver = try std.fmt.allocPrint(allocator, "{s}{s}", .{ range_prefix, resolved.version });
+                defer allocator.free(final_ver);
+                // For path dependencies, the "version" is the original spec
+                // (e.g. "path:../my-lib") since path deps don't have semver.
+                const dep_registry: ?[]const u8 = explicit_prefix;
+                const dep_constraint = if (explicit_prefix) |reg|
+                    if (std.mem.eql(u8, reg, "path")) (explicit_spec orelse final_ver) else final_ver
+                else if (resolved.version.len == 0 or std.mem.eql(u8, resolved.version, "0.0.0")) blk: {
+                    if (explicit_spec) |spec| break :blk spec;
+                    break :blk "*";
+                } else final_ver;
+                try mt.add_dependency_with_registry(allocator, pkg_name, dep_constraint, target_role, self.optional, dep_registry);
+                try added_list.append(allocator, try allocator.dupe(u8, pkg_name));
+            }
+
+            // Deferred edits still solve and validate the requested dependency.
+            // Only a syncing add needs materialized packages and lock entries.
+            if (self.no_sync) continue;
+
             // Materialize only if needed
             const mat_res = if (resolved.local_path) |p| moonstone.materialization.materializer.MaterializeResult{
                 .path = try allocator.dupe(u8, p),
@@ -981,38 +1009,6 @@ pub const add_command = struct {
                 };
             };
             defer mat_res.deinit(allocator);
-
-            // Update manifest for explicit dependencies
-            if (is_explicit) {
-                const range_prefix = blk: {
-                    if (self.save_exact) break :blk "";
-                    if (self.save_tilde) break :blk "~";
-                    break :blk "^";
-                };
-                // Store the dependency as a [[dependencies]] entry with an explicit
-                // registry identity and constraint. The constraint is always just
-                // the version (e.g. "^1.3.2-1"), never the full spec.
-                const final_ver = try std.fmt.allocPrint(allocator, "{s}{s}", .{ range_prefix, resolved.version });
-                defer allocator.free(final_ver);
-                const effective_kind = blk: {
-                    if (self.bin) break :blk moonstone.domain.manifest.Kind.bin;
-                    if (self.lib) break :blk moonstone.domain.manifest.Kind.lib;
-                    break :blk resolved.kind;
-                };
-                _ = effective_kind;
-                // For path dependencies, the "version" is the original spec
-                // (e.g. "path:../my-lib") since path deps don't have semver.
-                const dep_registry: ?[]const u8 = explicit_prefix;
-                const dep_constraint = if (explicit_prefix) |reg|
-                    if (std.mem.eql(u8, reg, "path")) (explicit_spec orelse final_ver) else final_ver
-                else if (resolved.version.len == 0 or std.mem.eql(u8, resolved.version, "0.0.0")) blk: {
-                    if (explicit_spec) |spec| break :blk spec;
-                    break :blk "*";
-                } else final_ver;
-                try mt.add_dependency_with_registry(allocator, pkg_name, dep_constraint, target_role, self.optional, dep_registry);
-                _ = effective_kind;
-                try added_list.append(allocator, try allocator.dupe(u8, pkg_name));
-            }
 
             // Update moonstone.lock
             var j: usize = 0;
@@ -1072,7 +1068,6 @@ pub const add_command = struct {
                     .link => "link",
                     .path => "path",
                     .artifact_hash => "store",
-                    .workspace => "workspace",
                 }),
                 .source = if (store_source.len > 0) try allocator.dupe(u8, store_source) else switch (resolved.origin) {
                     .moonstone_registry => if (resolved.source.len > 0) try allocator.dupe(u8, resolved.source) else if (resolved.registry_url) |url| try allocator.dupe(u8, url) else &.{},
@@ -1082,7 +1077,6 @@ pub const add_command = struct {
                     .artifact_hash => &.{},
                     // Workspace-RELATIVE, never absolute: the lock must mean
                     // the same thing in every checkout of this repository.
-                    .workspace => |w| try allocator.dupe(u8, w.rel_path),
                 },
                 .source_kind = if (store_source_kind.len > 0) try allocator.dupe(u8, store_source_kind) else &.{},
                 .source_payload = if (store_source_payload.len > 0) try allocator.dupe(u8, store_source_payload) else &.{},
@@ -1103,8 +1097,11 @@ pub const add_command = struct {
         }
         profiler.spanCount("add.materialize", profile_span, "packages", solution.count());
 
+        try ctx.checkCancellation();
         var restore_project_files = false;
-        errdefer if (restore_project_files) {
+        errdefer if (restore_project_files and ctx.published_count == 0) {
+            const previous_protection = io.swapCancelProtection(.blocked);
+            defer _ = io.swapCancelProtection(previous_protection);
             moonstone.project.manifest_editor.commitSource(io, original_toml) catch {};
             if (original_lock) |bytes| {
                 if (std.Io.Dir.cwd().createFileAtomic(io, lock_path, .{ .replace = true })) |atomic_file| {
@@ -1120,21 +1117,17 @@ pub const add_command = struct {
 
         // Write moonstone.toml and lock as one rollback unit with the following sync.
         if (!self.dry_run) {
-            restore_project_files = true;
+            restore_project_files = !self.no_sync;
             const serialized_manifest = try moonstone.project.manifest_editor.commit(allocator, io, &mt);
             defer allocator.free(serialized_manifest);
         }
 
-        // Adding a dependency changes every declared target closure. Keep the
-        // realizations as reusable resolution input, but discard profile
-        // references before the following sync rebuilds the active target.
-        // Retaining them here would leave v3 profiles pointing to stale
-        // realization hashes and make the lock unparsable.
-        for (lf.profiles.items) |profile| profile.deinit(allocator);
-        lf.profiles.clearRetainingCapacity();
+        if (!self.no_sync and !self.dry_run) {
+            // Normal add invalidates the old target closures. A deferred edit
+            // must leave the complete lock, including foreign profiles, intact.
+            for (lf.profiles.items) |profile| profile.deinit(allocator);
+            lf.profiles.clearRetainingCapacity();
 
-        // Write moonstone.lock
-        if (!self.dry_run) {
             const lock_bytes = try moonstone.domain.lockfile.render(allocator, &lf, original_lock);
             defer allocator.free(lock_bytes);
 
@@ -1163,7 +1156,12 @@ pub const add_command = struct {
             if (emitter) |e| {
                 try e.terminate(io, name, "ok", .{ .added = added_list.items, .dry_run = self.dry_run });
             } else {
-                if (self.dry_run) {
+                if (self.no_sync) {
+                    const action = if (self.dry_run) "Dry-run: would add" else "Added";
+                    const noun = if (added_list.items.len == 1) "dependency" else "dependencies";
+                    try stdout.print("{s} {d} {s} to moonstone.toml.\n", .{ action, added_list.items.len, noun });
+                    if (!self.dry_run) try stdout.print("Run `moon sync` to update the lock and environment.\n", .{});
+                } else if (self.dry_run) {
                     try stdout.print("Dry-run: would have added {d} packages and updated moonstone.lock.\n", .{added_list.items.len});
                 } else if (deferred_luarocks_sources) {
                     try stdout.print("Added {d} packages; LuaRocks sources will materialize during sync.\n", .{added_list.items.len});

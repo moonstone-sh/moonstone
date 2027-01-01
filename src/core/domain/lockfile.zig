@@ -323,6 +323,7 @@ pub const LockFile = struct {
             try writeTomlField(writer, "target", profile.target);
             try writeTomlField(writer, "runtime", profile.runtime);
             if (profile.lua_abi) |abi| try writeTomlField(writer, "lua_abi", abi);
+            if (profile.requirements_hash) |hash| try writeTomlField(writer, "requirements_hash", hash);
             try writer.print("packages = [", .{});
             for (profile.packages, 0..) |package, index| {
                 if (index > 0) try writer.print(", ", .{});
@@ -516,6 +517,11 @@ pub const LockFile = struct {
                 const target = table.get("target") orelse return error.InvalidLockFile;
                 const runtime = table.get("runtime") orelse return error.InvalidLockFile;
                 if (id != .string or target != .string or runtime != .string) return error.InvalidLockFile;
+                const requirements = table.get("requirements_hash");
+                if (requirements) |hash| {
+                    if (hash != .string or hash.string.len != 67 or !std.mem.startsWith(u8, hash.string, "b3:")) return error.InvalidLockFile;
+                    for (hash.string[3..]) |c| if (!std.ascii.isHex(c)) return error.InvalidLockFile;
+                }
                 var packages = std.ArrayList(res_profile.ProfilePackageRef).empty;
                 errdefer {
                     for (packages.items) |package| package.deinit(allocator);
@@ -550,7 +556,15 @@ pub const LockFile = struct {
                         try edges.append(allocator, .{ .from_package = try allocator.dupe(u8, from.string), .to_package = try allocator.dupe(u8, to.string), .constraint = if (constraint.len > 0) try allocator.dupe(u8, constraint) else "" });
                     }
                 }
-                try lf.profiles.append(allocator, .{ .id = try allocator.dupe(u8, id.string), .target = try allocator.dupe(u8, target.string), .runtime = try allocator.dupe(u8, runtime.string), .lua_abi = if (table.get("lua_abi")) |abi| try allocator.dupe(u8, abi.string) else null, .packages = try packages.toOwnedSlice(allocator), .edges = try edges.toOwnedSlice(allocator) });
+                try lf.profiles.append(allocator, .{
+                    .id = try allocator.dupe(u8, id.string),
+                    .target = try allocator.dupe(u8, target.string),
+                    .runtime = try allocator.dupe(u8, runtime.string),
+                    .lua_abi = if (table.get("lua_abi")) |abi| try allocator.dupe(u8, abi.string) else null,
+                    .requirements_hash = if (requirements) |hash| try allocator.dupe(u8, hash.string) else null,
+                    .packages = try packages.toOwnedSlice(allocator),
+                    .edges = try edges.toOwnedSlice(allocator),
+                });
             }
         }
 

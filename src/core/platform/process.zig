@@ -110,8 +110,29 @@ pub fn killTree(owner: *OwnedChild, io: std.Io) void {
     owner.child.kill(io);
 }
 
+const idle = @import("idle_deadline.zig");
+
+fn buildTimeout(env: ?*const std.process.Environ.Map) u32 {
+    if (env) |map| if (map.get("MOONSTONE_BUILD_IDLE_TIMEOUT_MS")) |text| {
+        if (std.fmt.parseUnsigned(u32, text, 10)) |ms| {
+            if (ms > 0) return ms;
+        } else |_| {}
+    };
+    return 15 * 60 * 1000;
+}
+
 /// Like std.process.run, with owned build-process cleanup on every error path.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOptions) anyerror!std.process.RunResult {
+    return runWithOutput(gpa, io, options, .capture);
+}
+
+pub const Output = enum { capture, stream_stderr, discard };
+
+pub fn runWithOutput(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOptions, output: Output) anyerror!std.process.RunResult {
+    return idle.run(std.process.RunResult, io, buildTimeout(options.environ_map), runUntilIdle, .{ gpa, io, options, output }, error.BuildIdleTimeout);
+}
+
+fn runUntilIdle(activity: *idle.Activity, gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOptions, output: Output) anyerror!std.process.RunResult {
     var child = try spawnOwned(io, .{
         .argv = options.argv,
         .cwd = options.cwd,
@@ -136,6 +157,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOptions) 
     const stderr_reader = multi_reader.reader(1);
 
     while (multi_reader.fill(options.reserve_amount, options.timeout)) |_| {
+        activity.touch(io);
+        if (output == .discard) stdout_reader.tossBuffered();
+        if (output == .stream_stderr and stderr_reader.buffered().len > 0)
+            std.Io.File.stderr().writeStreamingAll(io, stderr_reader.buffered()) catch {};
+        if (output != .capture) stderr_reader.tossBuffered();
         if (options.stdout_limit.toInt()) |limit| {
             if (stdout_reader.buffered().len > limit)
                 return error.StreamTooLong;
@@ -249,4 +275,18 @@ test "Windows cancellation kills descendants holding capture pipes" {
         try std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1), .awake);
     }
     return error.DescendantSurvivedCancellation;
+}
+
+test "build idle timeout follows child output rather than elapsed time" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("MOONSTONE_BUILD_IDLE_TIMEOUT_MS", "500");
+    const result = try run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "for i in 1 2 3 4 5 6 7 8; do echo tick; /bin/sleep 0.1; done" },
+        .environ_map = &env,
+    });
+    defer std.testing.allocator.free(result.stdout);
+    defer std.testing.allocator.free(result.stderr);
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, result.stdout, "tick"));
 }

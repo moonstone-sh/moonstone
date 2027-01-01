@@ -25,6 +25,6 @@ moon add rocks:inspect 2>&1 | tee output.log
 set -o pipefail
 
 grep "Error: Moonstone requires an active Lua runtime for this command" output.log
-grep "Please run \`moon set lua@5.4\` or \`moon set luajit@2.1\` to select one." output.log
+grep "Please run \`moon use lua@5.4\` or \`moon use luajit@2.1\` to select one." output.log
 
 echo "━━━ ✓ Missing runtime for rocks test passed ━━━"

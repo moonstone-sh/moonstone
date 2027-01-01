@@ -3,19 +3,18 @@ set -euo pipefail
 
 source "${PROJECT_ROOT}/tests/scripts/lib/assert.sh"
 
-WORKDIR="/tmp/moonstone-contract-add"
-rm -rf "${WORKDIR}"
-mkdir -p "${WORKDIR}"
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
 cd "${WORKDIR}"
 
-moon init . --name add-contract --no-git
+moon init . --name add-contract --no-git --no-sync
 moon set lua@5.4 --no-sync
 
+test ! -e moonstone.lock
 moon add inspect@3.1.2 --no-sync
 assert_file_contains moonstone.toml 'name = "inspect"'
 assert_file_contains moonstone.toml 'constraint = "^3.1.2"'
-assert_file_contains moonstone.lock 'name = "inspect"'
-assert_file_contains moonstone.lock 'version = "3.1.2"'
+test ! -e moonstone.lock
 
 moon add inspect@3.1.3 --save-exact --no-sync
 assert_file_contains moonstone.toml 'name = "inspect"'
@@ -33,8 +32,8 @@ if [[ "$(cat moonstone.toml)" != "${before}" ]]; then
   exit 1
 fi
 
-if moon add definitely-not-a-real-package --no-sync >/tmp/moonstone-contract-add-missing.out 2>&1; then
+if moon add definitely-not-a-real-package --no-sync >missing.out 2>&1; then
   echo "✗ missing package should fail"
   exit 1
 fi
-assert_contains "$(cat /tmp/moonstone-contract-add-missing.out)" "no versions of definitely-not-a-real-package match (*)" "missing package error"
+assert_contains "$(cat missing.out)" "no versions of definitely-not-a-real-package match (*)" "missing package error"

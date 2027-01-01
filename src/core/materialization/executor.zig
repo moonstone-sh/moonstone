@@ -51,6 +51,7 @@ pub fn executePlan(
     var bounded_env = std.process.Environ.Map.init(allocator);
     defer bounded_env.deinit();
 
+    if (env.get("MOONSTONE_BUILD_IDLE_TIMEOUT_MS")) |ms| try bounded_env.put("MOONSTONE_BUILD_IDLE_TIMEOUT_MS", ms);
     // Preserve minimum essentials
     if (env.get("PATH")) |p| try bounded_env.put("PATH", p);
     if (env.get("TMPDIR")) |t| try bounded_env.put("TMPDIR", t);
@@ -92,21 +93,17 @@ pub fn executePlan(
             try step_env.put(se.key, se.value);
         }
 
-        var child = owned_process.spawnOwned(io, .{
+        const result = owned_process.runWithOutput(allocator, io, .{
             .argv = argv_list.items,
             .cwd = .{ .path = step_cwd },
             .environ_map = &step_env,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        }) catch {
-            return error.ExecutionStepFailed;
+        }, .discard) catch |err| switch (err) {
+            error.Canceled, error.BuildIdleTimeout => return err,
+            else => return error.ExecutionStepFailed,
         };
-
-        defer owned_process.killTree(&child, io);
-        const term = child.wait(io) catch return error.ExecutionStepFailed;
-        if (term != .exited or term.exited != 0) {
-            return error.ExecutionStepFailed;
-        }
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        if (result.term != .exited or result.term.exited != 0) return error.ExecutionStepFailed;
     }
 
     // 2. Collect declared outputs into out_dir

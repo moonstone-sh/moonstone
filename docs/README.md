@@ -1,7 +1,10 @@
 # Moonstone documentation
 
+Use the [typed Lua API](LUA_API.md) to run tools, sync child projects and inspect locks from Lua.
+
 Use this directory by reader intent:
 
+- **Upgrading from 0.12:** [Lua entry points](CLI_WORKFLOWS.md#script-arguments), [selecting projects](orbit-migration.md), [multiplatform lockfiles](lock-portability.md)
 - **Architecture:** [`ARCHITECTURE.md`](ARCHITECTURE.md), [`REGISTRY_MODEL.md`](REGISTRY_MODEL.md)
 - **User/reference:** [`USAGE.md`](USAGE.md), [`PROJECT_ENVIRONMENT.md`](PROJECT_ENVIRONMENT.md), [`PLATFORMS.md`](PLATFORMS.md), [`GLOSSARY.md`](GLOSSARY.md)
 - **Automation/protocols:** [`CLI_NDJSON_PROTOCOL.md`](CLI_NDJSON_PROTOCOL.md)

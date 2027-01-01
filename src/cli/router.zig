@@ -59,6 +59,7 @@ pub const CommandNode = struct {
             .run_fn = struct {
                 fn argsWantJson(args: []const []const u8) bool {
                     for (args) |arg| {
+                        if (@hasDecl(CmdType, "forward_after_path") and (!std.mem.startsWith(u8, arg, "-") or std.mem.eql(u8, arg, "--"))) break;
                         if (std.mem.eql(u8, arg, "--json")) return true;
                     }
                     return false;
@@ -74,7 +75,7 @@ pub const CommandNode = struct {
                     }
                     const is_json = if (@hasField(CmdType, "json")) cmd.json or argsWantJson(args) else argsWantJson(args);
                     const cmd_name = if (@hasDecl(CmdType, "command_name")) CmdType.command_name else CmdType.name;
-                    try command_mod.reportError(ctx.allocator, ctx.io, ctx.stdout, is_json, err, cmd_name, ctx.error_detail);
+                    try command_mod.reportErrorWithEmitter(ctx.allocator, ctx.io, ctx.stdout, is_json, err, cmd_name, ctx.error_detail, if (ctx.command_events) |*events| events else null);
                     return error.AlreadyReported;
                 }
 
@@ -212,6 +213,10 @@ pub const CommandNode = struct {
                                 first_positional_index = i;
                             }
                             try positionals.append(ctx.allocator, arg);
+                            if (@hasDecl(CmdType, "forward_after_path") and !stop_parsing_flags) {
+                                stop_parsing_flags = true;
+                                if (i + 1 < args.len and std.mem.eql(u8, args[i + 1], "--")) i += 1;
+                            }
                         }
                     }
 
@@ -310,11 +315,7 @@ fn appendQuotedArg(allocator: std.mem.Allocator, out: *std.ArrayList(u8), arg: [
 /// dispatch); `offending_index` is the index within it of the first token
 /// that was collected as a positional before any '--' was seen. Inserting
 /// '--' there is always a valid fix regardless of how many such positionals
-/// a given command allows before the wrapped command itself (e.g. the orbit
-/// selector in `moon orbit exec <orbit> -- <command>`), because the router
-/// only ever tries to flag-parse tokens before '--' — a plain positional
-/// like an orbit name parses identically whether '--' precedes or follows
-/// it.
+/// a given command allows before the wrapped command itself.
 fn buildMissingDashDashSuggestion(
     allocator: std.mem.Allocator,
     ctx: *Context,
@@ -327,7 +328,7 @@ fn buildMissingDashDashSuggestion(
     try out.appendSlice(allocator, "moon");
 
     // ctx.all_args is [program, ...subcommand path..., ...leaf_args]; the
-    // global selectors and subcommand path (e.g. "--orbit child exec") is whatever sits
+    // global selectors and subcommand path (e.g. "-C child exec") is whatever sits
     // between the program name and leaf_args.
     if (ctx.all_args.len >= leaf_args.len + 1) {
         for (ctx.all_args[1 .. ctx.all_args.len - leaf_args.len]) |part| {
@@ -352,6 +353,36 @@ fn buildMissingDashDashSuggestion(
 }
 
 pub fn dispatch(root: CommandNode, args: []const []const u8, ctx: *Context) anyerror!void {
+    if (std.mem.eql(u8, root.name, "moon")) {
+        if (args.len == 0 or (args.len == 1 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")))) {
+            try ctx.stdout.writeAll(
+                \\Moonstone · Lua project environments
+                \\
+                \\Run a checkout
+                \\  moon sync --locked       Restore the environment from moonstone.lock
+                \\  moon run src/main.lua    Run a Lua file relative to the project root
+                \\
+                \\Change a project
+                \\  moon init demo           Create a project in demo/
+                \\  moon add <package>       Add a dependency
+                \\  moon remove <package>    Remove a dependency
+                \\  moon use lua@5.4         Save the project interpreter and sync
+                \\
+                \\Launch a tool
+                \\  moon exec -- <tool>      Run a command in the project environment
+                \\
+                \\Use -C <path> to select a directory, or moon <command> --help for details.
+                \\Run moon --help all for diagnostics, automation and administration.
+                \\
+            );
+            return;
+        }
+        // Keep the old event identity for 0.12 clients during migration.
+        if (std.mem.eql(u8, args[0], "set")) {
+            const legacy = CommandNode.from(@import("commands/interpreter_set.zig").LegacySetCommand);
+            return legacy.run_fn.?(args[1..], ctx);
+        }
+    }
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         try root.help_fn(&root, ctx.stdout);
         return;
@@ -627,9 +658,9 @@ test "exec recovery preserves project selectors and quotes their values" {
     var writer = std.Io.Writer.fixed(&bytes);
     var env = std.process.Environ.Map.init(allocator);
     const args = [_][]const u8{ "lua", "-e", "print(1)" };
-    const all = [_][]const u8{ "moon", "-C", "workspace root", "--orbit", "child", "exec", "lua", "-e", "print(1)" };
+    const all = [_][]const u8{ "moon", "-C", "workspace root/child", "exec", "lua", "-e", "print(1)" };
     var ctx = testContext(allocator, &writer, &env, &all);
     const node = CommandNode.from(@import("commands/exec.zig").ExecCommand);
     try testing.expectError(error.AlreadyReported, node.run_fn.?(&args, &ctx));
-    try testing.expectEqualStrings("moon -C 'workspace root' --orbit child exec -- lua -e 'print(1)'", ctx.error_detail.?.missing_dashdash.suggestion);
+    try testing.expectEqualStrings("moon -C 'workspace root/child' exec -- lua -e 'print(1)'", ctx.error_detail.?.missing_dashdash.suggestion);
 }

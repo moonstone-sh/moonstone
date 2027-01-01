@@ -11,12 +11,6 @@ name = "lua"
 version = "5.4"
 abi = "5.4"
 
-[scripts]
-test = 'busted -p "_spec%.moon$" spec/'
-build = "moonc -t build src/"
-run = 'moon src/main.moon "$@"'
-dev = 'moonc -t build src/ && lua build/src/main.lua "$@"'
-
 [[dependencies]]
 name = "dkjson"
 constraint = "^2.10-1"

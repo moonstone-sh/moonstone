@@ -14,7 +14,7 @@ Neovim's runtime path and the user's plugin manager own it.
 
 ```sh
 moon sync
-moon run export
+moon exec -- ballad play partiture.lua
 ```
 
 The registry package at `dist/nvim-plugin/registry-artifact/` records:
@@ -34,7 +34,7 @@ This does **not** run the plugin through `moon exec lua`. It launches Neovim,
 which provides the `vim` global and its own LuaJIT runtime:
 
 ```sh
-moon run smoke
+nvim --headless -u tests/minimal_init.lua '+lua assert(require("nvim_host_example").host() == "neovim")' +qa
 ```
 
 The command verifies only the host-owned module boundary. It does not execute
@@ -46,6 +46,6 @@ with the peer plugin installed.
 Use this shape for any integration whose runtime is supplied by another host:
 Neovim, OpenResty, LÖVE, a game engine, or an embedded Lua application.
 
-Keep Moonstone scripts as discoverable entrypoints. Keep host-specific behavior
+Keep host-specific behavior
 in ordinary Lua files and let the real host own its runtime API, module path,
 and lifecycle.

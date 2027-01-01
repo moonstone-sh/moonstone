@@ -46,7 +46,7 @@ moon sync
 Run static type checking across your `.tl` sources via Cyan:
 
 ```bash
-moon run check
+moon exec -- cyan build --check-only
 ```
 
 ### 3. Run Development Code
@@ -54,7 +54,7 @@ moon run check
 Execute the entry point directly via Cyan:
 
 ```bash
-moon run run -- --name Moonstone --greeting Welcome --count 3 --verbose
+moon exec -- cyan run src/main.tl --name Moonstone --greeting Welcome --count 3 --verbose
 ```
 
 ### 4. Build Intermediate Lua & Package Standalone Release Artifacts
@@ -62,13 +62,8 @@ moon run run -- --name Moonstone --greeting Welcome --count 3 --verbose
 Compile `src/*.tl` to `build/*.lua` via Cyan, then export a self-contained executable application layout into `./dist/`:
 
 ```bash
-moon run export
-```
-
-Or run Ballad directly via `moon exec`:
-
-```bash
-moon exec -- ballad -- play partiture.lua
+moon exec -- cyan build
+moon exec -- ballad play partiture.lua
 ```
 
 ### 5. Run the Exported Executable

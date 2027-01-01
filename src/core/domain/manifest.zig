@@ -1423,7 +1423,6 @@ pub const MoonstoneToml = struct {
     scripts: std.ArrayListUnmanaged(script_mod.ScriptDefinition) = .empty,
     tidy: Tidy = .{},
     registries: std.StringArrayHashMapUnmanaged(RegistryConfig) = .{},
-    orbits: std.ArrayListUnmanaged(OrbitConfig) = .empty,
     build: ?Build = null,
 
     pub const BuildEnvVar = struct {
@@ -1464,11 +1463,6 @@ pub const MoonstoneToml = struct {
             allocator.free(self.lib);
             allocator.free(self.profile);
         }
-    };
-
-    pub const OrbitConfig = struct {
-        name: []const u8,
-        path: []const u8,
     };
 
     pub const Origin = struct {
@@ -1728,6 +1722,8 @@ pub const MoonstoneToml = struct {
         var res = try parser.parseString(content);
         defer res.deinit();
         const table = res.value;
+
+        if (table.get("orbits") != null) return error.LegacyOrbitManifest;
 
         var self = MoonstoneToml.init(allocator);
         self.manifest_version = 1;
@@ -2023,29 +2019,6 @@ pub const MoonstoneToml = struct {
             try extractRegistriesFromToml(allocator, reg_val, &self.registries);
         }
 
-        self.orbits = .empty;
-        if (table.get("orbits")) |orbits_val| {
-            if (orbits_val == .table) {
-                if (orbits_val.table.get("member")) |members_val| {
-                    if (members_val == .array) {
-                        for (members_val.array.items) |member_val| {
-                            if (member_val == .table) {
-                                const name_val = member_val.table.get("name") orelse return error.OrbitMissingName;
-                                if (name_val != .string) return error.OrbitInvalidName;
-                                const path_val = member_val.table.get("path") orelse return error.OrbitMissingPath;
-                                if (path_val != .string) return error.OrbitInvalidPath;
-
-                                try self.orbits.append(allocator, .{
-                                    .name = try allocator.dupe(u8, name_val.string),
-                                    .path = try allocator.dupe(u8, path_val.string),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         return self;
     }
 
@@ -2098,11 +2071,6 @@ pub const MoonstoneToml = struct {
             for (build.lua_cmodule) |entry| entry.deinit(allocator);
             allocator.free(build.lua_cmodule);
         }
-        for (self.orbits.items) |o| {
-            allocator.free(o.name);
-            allocator.free(o.path);
-        }
-        self.orbits.deinit(allocator);
     }
 
     /// Serializes to TOML.
@@ -2173,15 +2141,6 @@ pub const MoonstoneToml = struct {
                 if (script.shell) try writer.writeAll(" }");
                 try writer.print("\n", .{});
             }
-        }
-
-        for (self.orbits.items) |orbit| {
-            try writer.print("\n[[orbits.member]]\n", .{});
-            try writer.print("name = ", .{});
-            try writeTomlString(writer, orbit.name);
-            try writer.print("\npath = ", .{});
-            try writeTomlString(writer, orbit.path);
-            try writer.print("\n", .{});
         }
 
         if (self.build) |build| {
@@ -2803,14 +2762,6 @@ test "MoonstoneToml round-trips every root configuration section" {
         \\
         \\alpha.posix.sh = "lua alpha.lua"
         \\
-        \\[[orbits.member]]
-        \\name = "first"
-        \\path = "examples/first"
-        \\
-        \\[[orbits.member]]
-        \\name = "second"
-        \\path = "examples/second"
-        \\
         \\[build.env]
         \\OPENSSL_DIR = "/opt/openssl"
         \\CC = { from = "CC", optional = true, default = "zig cc" }
@@ -2863,9 +2814,6 @@ test "MoonstoneToml round-trips every root configuration section" {
     try std.testing.expectEqualStrings("round trip coverage", round_tripped.package.description.?);
     try std.testing.expectEqualStrings("lua alpha.lua", round_tripped.findScript("alpha").?.command);
     try std.testing.expectEqualStrings("lua zeta.lua", round_tripped.findScript("zeta").?.command);
-    try std.testing.expectEqual(@as(usize, 2), round_tripped.orbits.items.len);
-    try std.testing.expectEqualStrings("first", round_tripped.orbits.items[0].name);
-    try std.testing.expectEqualStrings("examples/second", round_tripped.orbits.items[1].path);
 
     const build = round_tripped.build orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("/opt/openssl", build.env.get("OPENSSL_DIR").?.value.?);

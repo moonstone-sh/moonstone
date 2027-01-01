@@ -29,12 +29,17 @@ case "${suite}" in
 esac
 
 prefix_root="$(mktemp -d)"
-trap 'rm -rf "${prefix_root}"' EXIT
 
 export WINEDEBUG=-all
 export WINEDLLOVERRIDES="mscoree,mshtml="
 export WINEARCH=win64
 export WINEPREFIX="${prefix_root}/wine-prefix"
+cleanup() {
+    # Wait for the test server to finish writing its registry before removal.
+    WINEPREFIX="${prefix_root}/wine-prefix" wineserver -w
+    rm -rf "${prefix_root}"
+}
+trap cleanup EXIT
 # Keep human CLI output deterministic in this CI/local compatibility harness.
 export MOONSTONE_NO_PROGRESS=1
 
@@ -144,11 +149,12 @@ abi = "5.4"
 [scripts]
 check = "lua"
 TOML
+touch "$project/check.lua"
 
 wine_moon -C "${project_win}" sync --offline
 test -f "${project}/.moonstone/env/bin/lua.exe"
 test -f "${project}/.moonstone/env/bin/nativeprobe.dll"
-wine_moon -C "${project_win}" run check
+wine_moon -C "${project_win}" run check.lua
 
 # A symlinked launcher loads the DLL from the store; a copied launcher needs
 # the fallback's local copy. Assert the latter whenever Wine/native Windows did
@@ -175,7 +181,7 @@ environment="$(wine_moon -C "${project_win}" env --json)"
     exit 1
 }
 
-wine_moon -C "${project_win}" run check
+wine_moon -C "${project_win}" run check.lua
 wine_moon -C "${project_win}" exec -- cmd /d /s /c 'exit /b 0'
 
 cmd_exe="$(winepath -u 'C:\\windows\\system32\\cmd.exe')"

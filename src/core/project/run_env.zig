@@ -89,7 +89,7 @@ pub fn get_run_env(
     start_path: []const u8,
     base_env: *std.process.Environ.Map,
 ) !RunEnv {
-    return getRunEnv(allocator, io, start_path, base_env, false);
+    return getRunEnv(allocator, io, start_path, base_env, false, null);
 }
 
 /// Like `get_run_env`, but `start_path` has already been resolved by the
@@ -101,7 +101,19 @@ pub fn get_run_env_at_root(
     start_path: []const u8,
     base_env: *std.process.Environ.Map,
 ) !RunEnv {
-    return getRunEnv(allocator, io, start_path, base_env, true);
+    return getRunEnv(allocator, io, start_path, base_env, true, null);
+}
+
+/// Running a file must never inherit an ancestor or global interpreter
+/// when the selected project's own environment is absent or stale.
+pub fn forProjectFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    base_env: *std.process.Environ.Map,
+    expected: *const manifest.MoonstoneToml,
+) !RunEnv {
+    return getRunEnv(allocator, io, root, base_env, true, expected);
 }
 
 fn getRunEnv(
@@ -110,6 +122,7 @@ fn getRunEnv(
     start_path: []const u8,
     base_env: *std.process.Environ.Map,
     start_path_is_resolved: bool,
+    expected: ?*const manifest.MoonstoneToml,
 ) !RunEnv {
     const platform_fs = @import("../platform/fs.zig");
     const paths = try platform_fs.resolve_moonstone(allocator, base_env, io);
@@ -137,6 +150,7 @@ fn getRunEnv(
             break;
         }
 
+        if (expected != null) return error.NoActiveEnvironment;
         const parent = std.fs.path.dirname(current_path) orelse {
             break;
         };
@@ -168,8 +182,22 @@ fn getRunEnv(
             var res = try parser.parseString(c);
             defer res.deinit();
 
-            const runtime_table = res.value.get("runtime").?.table;
-            const abi = runtime_table.get("abi").?.string;
+            const runtime = res.value.get("runtime") orelse return error.NoActiveEnvironment;
+            if (runtime != .table) return error.NoActiveEnvironment;
+            const runtime_table = runtime.table;
+            const abi_value = runtime_table.get("abi") orelse return error.NoActiveEnvironment;
+            if (abi_value != .string) return error.NoActiveEnvironment;
+            const abi = abi_value.string;
+            if (expected) |project| {
+                const canonical = @import("../domain/package_spec.zig").canonicalOfficialRuntime;
+                const name = runtime_table.get("name") orelse return error.NoActiveEnvironment;
+                const version = runtime_table.get("version") orelse return error.NoActiveEnvironment;
+                if (name != .string or version != .string) return error.NoActiveEnvironment;
+                if (!std.mem.eql(u8, canonical(name.string), canonical(project.runtimeName())) or
+                    !@import("../resolution/options.zig").runtimeAbiMatches(project.runtimeAbi(), abi) or
+                    !@import("../domain/semver.zig").matches(version.string, project.runtimeConstraint()))
+                    return error.StaleProjectRuntime;
+            }
 
             var lua_ver_dot: []const u8 = undefined;
             if (std.mem.startsWith(u8, abi, "lua") and abi.len >= 5) {
@@ -207,6 +235,8 @@ fn getRunEnv(
             return run_env;
         }
     }
+
+    if (expected != null) return error.NoActiveEnvironment;
 
     // 2. Global fallback
     const config_toml_path = try std.fs.path.join(allocator, &.{ paths.config, "config.toml" });

@@ -88,20 +88,8 @@ pub const CompletionsCommand = struct {
         defer raw.deinit(ctx.allocator);
         try raw.append(ctx.allocator, "moon");
         try raw.appendSlice(ctx.allocator, args_list.items);
-        const completing_empty_orbit = raw.items.len >= 3 and std.mem.eql(u8, raw.items[raw.items.len - 2], "--orbit") and raw.items[raw.items.len - 1].len == 0;
-        if (completing_empty_orbit) raw.items[raw.items.len - 1] = "__completion__";
         const parsed = @import("../global_options.zig").extractDirectory(ctx.allocator, raw.items) catch return;
         if (parsed.directory) |directory| moonstone.platform.fs.setCurrentPath(ctx.io, directory) catch return;
-        if (parsed.orbit) |orbit| {
-            if (parsed.args.len == 1) {
-                const names = try @import("orbit_selection.zig").complete(ctx);
-                for (names) |orbit_name| if (std.mem.startsWith(u8, orbit_name, if (completing_empty_orbit) "" else orbit)) try ctx.stdout.print("{s}\n", .{orbit_name});
-                return;
-            }
-            const path = @import("orbit_selection.zig").select(ctx.allocator, ctx.io, orbit) catch return;
-            defer ctx.allocator.free(path);
-            try moonstone.platform.fs.setCurrentPath(ctx.io, path);
-        }
         const suggestions = try router.complete(ctx.root.?, parsed.args[1..], ctx);
         for (suggestions) |s| {
             try ctx.stdout.print("{s}\n", .{s});
@@ -119,8 +107,8 @@ pub const CompletionsCommand = struct {
             \\  i=2
             \\  while (( i <= n )); do
             \\    case "$words[$i]" in
-            \\      -C|--directory|--orbit) moon_scope+=("$words[$i]" "$words[$((i+1))]"); (( i+=2 ));;
-            \\      --directory=*|--orbit=*) moon_scope+=("$words[$i]"); (( i++ ));;
+            \\      -C|--directory) moon_scope+=("$words[$i]" "$words[$((i+1))]"); (( i+=2 ));;
+            \\      --directory=*) moon_scope+=("$words[$i]"); (( i++ ));;
             \\      *) break;;
             \\    esac
             \\  done
@@ -230,8 +218,8 @@ pub const CompletionsCommand = struct {
             \\  i=1
             \\  while (( i < n )); do
             \\    case "${{COMP_WORDS[$i]}}" in
-            \\      -C|--directory|--orbit) MOON_SCOPE+=("${{COMP_WORDS[$i]}}" "${{COMP_WORDS[$((i+1))]}}"); (( i+=2 ));;
-            \\      --directory=*|--orbit=*) MOON_SCOPE+=("${{COMP_WORDS[$i]}}"); (( i++ ));;
+            \\      -C|--directory) MOON_SCOPE+=("${{COMP_WORDS[$i]}}" "${{COMP_WORDS[$((i+1))]}}"); (( i+=2 ));;
+            \\      --directory=*) MOON_SCOPE+=("${{COMP_WORDS[$i]}}"); (( i++ ));;
             \\      *) break;;
             \\    esac
             \\  done
@@ -388,10 +376,10 @@ pub const CompletionsCommand = struct {
             \\    printf '%s\n' moon
             \\    while test $i -le (count $toks)
             \\        switch "$toks[$i]"
-            \\            case -C --directory --orbit
+            \\            case -C --directory
             \\                printf '%s\n' "$toks[$i]" "$toks[(math $i + 1)]"
             \\                set i (math $i + 2)
-            \\            case '--directory=*' '--orbit=*'
+            \\            case '--directory=*'
             \\                printf '%s\n' "$toks[$i]"
             \\                set i (math $i + 1)
             \\            case '*'
@@ -408,9 +396,9 @@ pub const CompletionsCommand = struct {
             \\    set i 2
             \\    while test $i -le $n
             \\        switch "$toks[$i]"
-            \\            case -C --directory --orbit
+            \\            case -C --directory
             \\                set i (math $i + 2)
-            \\            case '--directory=*' '--orbit=*'
+            \\            case '--directory=*'
             \\                set i (math $i + 1)
             \\            case '*'
             \\                break

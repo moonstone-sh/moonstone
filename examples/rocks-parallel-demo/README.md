@@ -55,8 +55,8 @@ without losing its position.
 After syncing, run:
 
 ```bash
-moon run verify
-moon run verify -- --json
+moon run src/verify.lua
+moon run src/verify.lua -- --json
 ```
 
 The example intentionally uses only ordinary public rocks. The first sync

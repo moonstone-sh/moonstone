@@ -54,14 +54,27 @@ PY
 "$MOON" add --global luajit@2.1.0-beta3 --registry "file://$WORK/registry" >/dev/null
 cd "$WORK/project"
 "$MOON" init . --name runtime-contract --interpreter lua@5.4.123 --no-sync --no-git >/dev/null
-"$MOON" set luajit@2.1.0-beta3 --no-sync --json > "$WORK/set.jsonl"
+short_help=$("$MOON" --help)
+full_help=$("$MOON" --help all)
+[[ "$short_help" == "$("$MOON")" ]]
+[[ "$(grep -c '^  moon ' <<<"$short_help")" == 7 ]]
+for command in sync run init add remove use exec; do
+    grep -Eq "^  moon $command " <<<"$short_help"
+    grep -Eq "^  $command " <<<"$full_help"
+done
+grep -q '^  manifest ' <<<"$full_help"
+if grep -q '^  set ' <<<"$full_help"; then exit 1; fi
+"$MOON" set lua@5.4.123 --no-sync --json > "$WORK/legacy.jsonl"
+grep -q '"command":"set"' "$WORK/legacy.jsonl"
+"$MOON" use luajit@2.1.0-beta3 --no-sync --json > "$WORK/use.jsonl"
+grep -q '"command":"use"' "$WORK/use.jsonl"
 grep -q 'name = "luajit"' moonstone.toml
 grep -q 'abi = "5.1"' moonstone.toml
 if "$MOON" remove luajit --no-sync > "$WORK/primary-remove.log" 2>&1; then
     echo 'Project removal silently replaced the primary runtime' >&2; exit 1
 fi
-grep -q 'moon set' "$WORK/primary-remove.log"
-"$MOON" set --global luajit@2.1.0-beta3 --json > "$WORK/global.jsonl"
+grep -q 'moon use' "$WORK/primary-remove.log"
+"$MOON" use --global luajit@2.1.0-beta3 --json > "$WORK/global.jsonl"
 # The shared TOML editor creates the config even in a fresh home.
 "$MOON" config show > "$WORK/config-paths"
 config_file=$(sed -n 's/^ *Config File: *//p' "$WORK/config-paths")
@@ -70,7 +83,7 @@ if "$MOON" remove --global luajit@2.1.0-beta3 --json > "$WORK/blocked.jsonl"; th
     echo 'Removed a globally selected runtime' >&2; exit 1
 fi
 grep -q 'InterpreterStillReferenced' "$WORK/blocked.jsonl"
-"$MOON" set --global lua@5.4.123 >/dev/null
+"$MOON" use --global lua@5.4.123 >/dev/null
 "$MOON" sync > "$WORK/sync.log" 2>&1 || { cat "$WORK/sync.log"; exit 1; }
 if "$MOON" remove --global luajit@2.1.0-beta3 --json > "$WORK/project-blocked.jsonl"; then
     echo 'Removed a project-referenced runtime' >&2; exit 1
@@ -81,28 +94,28 @@ protected_hash=$(sed -n 's/^artifact_hash = "\(.*\)"/\1/p' moonstone.lock | head
 if grep -Fq "Would GC: $protected_hash" "$WORK/prune.log"; then
     echo 'Prune ignored the registered project lock' >&2; exit 1
 fi
-"$MOON" set lua@5.4.123 >/dev/null
+"$MOON" use lua@5.4.123 >/dev/null
 # Retained lock profiles still own their runtimes after switching the active one.
 if "$MOON" remove --global luajit@2.1.0-beta3 --json > "$WORK/profile-blocked.jsonl"; then
     echo 'Removed a runtime retained by a lock profile' >&2; exit 1
 fi
-# Root-first workspace sync; each child remains an independent project.
+# Each child syncs independently.
 "$MOON" init child --name workspace-child --interpreter lua@5.4.123 --no-sync --no-git >/dev/null
-"$MOON" orbit add --name child --path child >/dev/null
-"$MOON" sync --all --offline --json > "$WORK/workspace.log" 2>&1 || { cat "$WORK/workspace.log"; exit 1; }
+"$MOON" -C child sync --offline --json > "$WORK/workspace.log" 2>&1 || { cat "$WORK/workspace.log"; exit 1; }
 test -f child/moonstone.lock
 python3 - "$WORK/workspace.log" <<'PY_WORKSPACE'
 import json,sys
 rows=[json.loads(line) for line in open(sys.argv[1])]
 assert sum(r['terminator'] for r in rows)==1
-assert rows[-1]['value']=='workspace.complete'
+assert rows[-1]['value']=='sync.complete'
 assert [r['seq'] for r in rows]==list(range(1,len(rows)+1))
-assert [r['data'].get('orbit') for r in rows if r['value']=='project.begin']==[None,'child']
 PY_WORKSPACE
-"$MOON" -C "$WORK/project" --orbit child exec -- lua > "$WORK/orbit-exec"
+"$MOON" -C "$WORK/project/child" exec -- lua > "$WORK/orbit-exec"
 grep -q 'lua 5.4.123' "$WORK/orbit-exec"
-if "$MOON" --orbit child sync --all > /dev/null 2>&1; then echo 'Conflicting workspace selection accepted' >&2; exit 1; fi
-"$MOON" completions --complete "moon --orbit " | grep -Fx child
+if "$MOON" --orbit child sync --all > /dev/null 2>&1; then echo 'Retired selector accepted' >&2; exit 1; fi
+if "$MOON" completions --complete "moon " | grep -Fx orbit; then exit 1; fi
+if "$MOON" --help | grep -w orbit; then exit 1; fi
+if "$MOON" --orbit=child exec -- lua >/dev/null 2>&1; then exit 1; fi
 # Link registration and dependency removal never delete the source project.
 "$MOON" -C child link >/dev/null
 "$MOON" add link:workspace-child --no-sync >/dev/null
@@ -126,27 +139,9 @@ PY_LIST
 if grep -q 'Index compacted' "$WORK/compact-plan"; then exit 1; fi
 "$MOON" store prune --compact > "$WORK/compact"
 grep -q 'Index compacted' "$WORK/compact"
-for legacy in 'store query' 'index vacuum' 'orbit sync' 'orbit exec' 'orbit run'; do
+for legacy in 'store query' 'index vacuum' 'orbit list' 'orbit sync' 'orbit exec' 'orbit run'; do
     if "$MOON" $legacy > /dev/null 2>&1; then echo "Legacy command still public: $legacy" >&2; exit 1; fi
 done
-# Failure in a member stops before later members; --locked reaches children.
-"$MOON" init blocked --name blocked-child --interpreter lua@5.4.123 --no-sync --no-git >/dev/null
-"$MOON" init later --name later-child --interpreter lua@5.4.123 --no-sync --no-git >/dev/null
-"$MOON" orbit add --name blocked --path blocked >/dev/null
-"$MOON" orbit add --name later --path later >/dev/null
-"$MOON" sync --offline > "$WORK/root-refresh.log" 2>&1
-if "$MOON" sync --all --locked --offline > "$WORK/fail-fast.log" 2>&1; then echo 'Missing member lock ignored' >&2; exit 1; fi
-grep -q "orbit 'blocked'" "$WORK/fail-fast.log"
-test ! -f later/moonstone.lock
-if "$MOON" sync --all --locked --offline --json > "$WORK/fail-fast.jsonl"; then exit 1; fi
-python3 - "$WORK/fail-fast.jsonl" <<'PY_FAILURE'
-import json,sys
-rows=[json.loads(line) for line in open(sys.argv[1])]
-assert sum(r['terminator'] for r in rows)==1
-assert rows[-1]['kind']=='ERROR' and rows[-1]['data']['orbit']=='blocked'
-assert [r['seq'] for r in rows]==list(range(1,len(rows)+1))
-assert not any(r['value']=='workspace.complete' for r in rows)
-PY_FAILURE
 # Dispose of the complete fixture project; there are now no project references.
 cd "$WORK"
 rm -rf "$WORK/project"

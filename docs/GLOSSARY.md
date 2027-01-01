@@ -60,7 +60,7 @@ Examples:
 - Code generator
 
 Rules:
-- Available to `moon exec <tool>`.
+- Available to `moon exec -- <tool>`.
 - Not mixed into the project runtime `PATH` or `LUA_PATH` by default.
 - Ignored for runtime export.
 
@@ -153,58 +153,8 @@ A package declares capabilities via `[[provides]]` entries in its descriptor.
 
 ---
 
-## Orbits (Workspaces)
+## Project directory
 
-An **Orbit** is a workspace setup where multiple local projects/packages are
-managed from a single root project. Each child remains an independent
-Moonstone project with its own isolated environment and `moonstone.lock`.
-
-**Key Concepts:**
-- Defined using the `[[orbits.member]]` array in `moonstone.toml` of the root project.
-- A member specifies a `name` and a `path`.
-- An orbit path must be a child project directory with its own valid `moonstone.toml`.
-- Orbit names and paths are unique within the root project.
-- `moon sync` synchronizes the current project. `moon sync --all` synchronizes
-  the root first, then each directly declared child in manifest order.
-- `moon --orbit NAME sync` selects one declared child. The global selector also
-  works with `exec`, `run`, `env`, and other project commands, and composes with
-  `-C ROOT`. Use `-C PATH` for arbitrary directories.
-- `--locked`, `--update`, `--offline`, and other sync flags apply to each selected
-  project. Workspace sync stops at the first failure; earlier changes remain.
-  It does not recursively traverse nested orbits or roll back completed work.
-- `--orbit NAME sync --all` is rejected: select either one child or the workspace.
-
-Orbit members keep independent dependency closures and runtime scopes. A path
-or link dependency brought in by an orbit is expanded with its transitive
-descriptor dependencies before Moonstone links the child environment. Pure Lua
-dependencies may cross an isolated tool runtime boundary; native Lua modules
-remain ABI-bound to their matching runtime.
-
-Ballad can consume an orbit only when a parent partiture explicitly maps it to
-a child partiture. This is not Orbit metadata: Moonstone remains unaware of
-Ballad release policy, while `moon --orbit NAME exec` supplies the child-scoped
-interpreter and tool closure needed to run the export safely.
-
-**Managing Members:**
-```bash
-moon orbit add --name openresty --path bench/competitors/openresty
-moon orbit remove openresty
-moon sync --all                 # root, then direct children
-moon --orbit openresty sync      # one declared child
-```
-
-`moon orbit add --path` offers completion for descendant directories that
-contain `moonstone.toml`. It rejects paths outside the root project, the root
-project itself, missing or invalid child manifests, duplicate names, and a
-second orbit declaration for the same path.
-
-**Example Definition:**
-```toml
-[[orbits.member]]
-name = "meteorite"
-path = "bench/meteorite"
-
-[[orbits.member]]
-name = "openresty"
-path = "bench/openresty"
-```
+A directory containing a Moonstone manifest. Use `moon -C apps/server sync`
+to select it and `moon add path:packages/parser` to consume a local library.
+See [migrating Orbits](orbit-migration.md).
